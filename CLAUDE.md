@@ -27,7 +27,7 @@ authoritative description of the decision order and Kafka commands.
 - Do not push. The human pushes after reviewing.
 - The main branch is `main`: branch from it, diff and review against it (`git diff main...HEAD`). `master` is an old line that shares almost no history with `main`; never use it as a base.
 - `X-Banjax-Decision` strings (`DecisionListResultToString`) are a log contract read from nginx logs by downstream tooling: never rename one; add new ones.
-- When behavior changes, update `PSEUDOCODE_DESCRIPTION.md` and the README in the same change.
+- Do not write comments in code as documentation (what a function does, how a feature works, the decision order, usage): they drift from the code and duplicate the docs. That text goes in `PSEUDOCODE_DESCRIPTION.md` and the README, which must always reflect what the code does: when behavior changes, update both in the same change. Config and compose files (`banjax-config.yaml`, `docker-compose.yml`) still carry their explanatory comments.
 
 ## Code here that new code must not copy
 
@@ -52,7 +52,7 @@ authoritative description of the decision order and Kafka commands.
 ## Conventions seen in this code
 
 - Wrap errors with `fmt.Errorf("...: %w", err)`; log with a subsystem prefix (`INIT:`, `KAFKA:`, `HOT-RELOAD:`, `DEFLECT-CHALLENGE:`).
-- Comments say why, not what. New files start with the BSD license header used in the other files (current year).
+- The only comments to add in code are short notes on a non-obvious why (a constraint or trap the code cannot show); see the documentation rule above. New files start with the BSD license header used in the other files (current year).
 - Decision lists are touched only through their methods (`DynamicDecisionLists` holds a mutex; `StaticDecisionLists` swaps an atomic pointer); never reach into their maps.
 - Tests: testify `assert`, table-driven with `t.Run` and sentence-like case names (see `internal/two_step_ban_test.go`).
 - No new dependency without a clear need; pin it and run `scripts/dev vuln`.
