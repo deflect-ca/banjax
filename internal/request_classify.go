@@ -79,7 +79,7 @@ var subresourceDests = map[string]bool{
 // IsSubresource reports whether r is a browser request whose response the browser will
 // not render as a page: fetch() or XMLHttpRequest, an image, script, stylesheet, font,
 // media file, worker, WebSocket handshake and so on. Such a request can't display an
-// HTML challenge, so banjax answers a challenged one with a 403 JSON error instead (see
+// HTML challenge, so banjax answers a challenged one with a JSON error instead (see
 // xhrChallenge) and does not count it toward the failed challenge ban.
 //
 // Because that exempts the request from counting, the check is strict and any header

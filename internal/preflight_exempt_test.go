@@ -91,7 +91,7 @@ global_user_agent_decision_lists:
 
 			// the call the preflight was for is still challenged
 			recorder, _, result := h.serve(tt.host, withHeader(fetchHeaders, "Origin", "https://www.example.com"))
-			assert.Equal(t, 403, recorder.Code)
+			assert.Equal(t, 429, recorder.Code)
 			assert.True(t, result.XHRChallenge)
 		})
 	}

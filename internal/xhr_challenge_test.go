@@ -137,10 +137,18 @@ func (h *xhrHarness) serve(host string, headers map[string]string, cookies ...*h
 
 // serveMethod is serve for a client request made with method (nginx proxies it unchanged).
 func (h *xhrHarness) serveMethod(method string, host string, headers map[string]string, cookies ...*http.Cookie) (*httptest.ResponseRecorder, *gin.Context, DecisionForNginxResult) {
+	return h.serveFrom(xhrTestIp, method, host, "/api/items", headers, cookies...)
+}
+
+func (h *xhrHarness) servePath(host string, path string, headers map[string]string, cookies ...*http.Cookie) (*httptest.ResponseRecorder, *gin.Context, DecisionForNginxResult) {
+	return h.serveFrom(xhrTestIp, http.MethodGet, host, path, headers, cookies...)
+}
+
+func (h *xhrHarness) serveFrom(ip string, method string, host string, path string, headers map[string]string, cookies ...*http.Cookie) (*httptest.ResponseRecorder, *gin.Context, DecisionForNginxResult) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	c.Request = buildDecisionForNginxTestContext(xhrTestIp, host, "/api/items", "ua", "").Request
+	c.Request = buildDecisionForNginxTestContext(ip, host, path, "ua", "").Request
 	c.Request.Method = method
 	for name, value := range headers {
 		c.Request.Header.Set(name, value)
@@ -155,11 +163,12 @@ func (h *xhrHarness) serveMethod(method string, host string, headers map[string]
 	return recorder, c, result
 }
 
-func assertXHRChallenge(t *testing.T, recorder *httptest.ResponseRecorder, challengeType string, decision string) {
+func assertXHRChallenge(t *testing.T, recorder *httptest.ResponseRecorder, challengeType string) {
 	t.Helper()
-	assert.Equal(t, 403, recorder.Code)
+	assert.Equal(t, 429, recorder.Code)
 	assert.Contains(t, recorder.Header().Get("Content-Type"), "application/json")
-	assert.Equal(t, decision, recorder.Header().Get("X-Banjax-Decision"))
+	assert.Equal(t, "APIChallengeTooManyRequests", recorder.Header().Get("X-Banjax-Decision"))
+	assert.Equal(t, "", recorder.Header().Get("Retry-After"))
 	assert.Equal(t, "", recorder.Header().Get("X-Accel-Redirect"), "answered by banjax, not nginx's @access_denied")
 	assert.Equal(t, "no-cache,no-store", recorder.Header().Get("Cache-Control"))
 	for _, cookie := range recorder.Result().Cookies() {
@@ -298,7 +307,8 @@ func TestXHRChallengeResponseShape(t *testing.T) {
 			tt.setup(h)
 			recorder, _, result := h.serve(tt.host, tt.headers)
 			if tt.wantJSON {
-				assertXHRChallenge(t, recorder, tt.challengeType, tt.decision)
+				assertXHRChallenge(t, recorder, tt.challengeType)
+				assert.Equal(t, tt.decision, result.DecisionListResult.String())
 				assert.True(t, result.XHRChallenge)
 			} else {
 				assertHTMLChallenge(t, recorder)
@@ -318,9 +328,9 @@ func TestXHRChallengeValidCookieGranted(t *testing.T) {
 	assert.Equal(t, "@access_granted", recorder.Header().Get("X-Accel-Redirect"))
 	assert.False(t, result.XHRChallenge)
 
-	// a bad cookie on an XHR is still the JSON 403
+	// a bad cookie on an XHR is still the JSON error
 	recorder, _, _ = h.serve(xhrTestHost, fetchHeaders, &http.Cookie{Name: ChallengeCookieName, Value: "Zm9yZ2Vk"})
-	assertXHRChallenge(t, recorder, "sha_inv", "ExpiringChallenge")
+	assertXHRChallenge(t, recorder, "sha_inv")
 }
 
 func TestXHRChallengeCORS(t *testing.T) {
@@ -349,7 +359,7 @@ func TestXHRChallengeCORS(t *testing.T) {
 				headers = withHeader(fetchHeaders, "Origin", tt.origin)
 			}
 			recorder, _, _ := h.serve(xhrTestHost, headers)
-			assertXHRChallenge(t, recorder, "sha_inv", "ExpiringChallenge")
+			assertXHRChallenge(t, recorder, "sha_inv")
 			assert.Equal(t, "Origin", recorder.Header().Get("Vary"))
 			if tt.wantAllow {
 				assert.Equal(t, tt.origin, recorder.Header().Get("Access-Control-Allow-Origin"))
@@ -374,7 +384,7 @@ func TestXHRChallengeNotCountedAsFailedChallenge(t *testing.T) {
 			// well past too_many_failed_challenges_threshold (3)
 			for i := 0; i < 10; i++ {
 				recorder, _, result := h.serve(xhrTestHost, fetchHeaders)
-				assert.Equal(t, 403, recorder.Code)
+				assert.Equal(t, 429, recorder.Code)
 				assert.True(t, result.XHRChallenge)
 				assert.False(t, result.TooManyFailedChallengesResult.Exceeded)
 			}
@@ -465,8 +475,8 @@ func TestXHRChallengeCounters(t *testing.T) {
 	}
 }
 
-// With too_many_403_ban_to_iptables_ban, a challenged XHR's 403 is not counted, so a polling
-// SPA is not iptables banned while it is challenged. A real block's 403 still is.
+// A polling SPA is not iptables banned while it is challenged, and a block's 403 for a
+// subresource is not counted either; a page's 403 still is.
 func TestXHRChallengeNotCountedAsTooMany403s(t *testing.T) {
 	h := newXHRHarness(t, xhrTestConfig(`
 too_many_403_ban_to_iptables_ban: true
@@ -477,16 +487,23 @@ too_many_403_ban_threshold: 2
 
 	for i := 0; i < 10; i++ {
 		recorder, _, result := h.serve(xhrTestHost, fetchHeaders)
-		assert.Equal(t, 403, recorder.Code)
+		assert.Equal(t, 429, recorder.Code)
 		assert.Nil(t, result.TooMany403Result)
 	}
 	assert.Equal(t, "", h.banner.bannedIp)
 
-	// a block's 403 is still counted
 	h.decisionLists.Update(h.config, xhrTestIp, time.Now().Add(time.Hour), NginxBlock, true, xhrTestHost, AltChaOptions{})
 	var result DecisionForNginxResult
+	for i := 0; i < 10; i++ {
+		var recorder *httptest.ResponseRecorder
+		recorder, _, result = h.serve(xhrTestHost, fetchHeaders)
+		assert.Equal(t, 403, recorder.Code)
+		assert.Nil(t, result.TooMany403Result, "a subresource's 403 is not counted")
+	}
+	assert.Equal(t, "", h.banner.bannedIp)
+
 	for i := 0; i < 3; i++ {
-		_, _, result = h.serve(xhrTestHost, fetchHeaders)
+		_, _, result = h.serve(xhrTestHost, navigationRequestHeaders)
 		assert.False(t, result.XHRChallenge)
 	}
 	if assert.NotNil(t, result.TooMany403Result) {

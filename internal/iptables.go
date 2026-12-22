@@ -119,6 +119,8 @@ type BannerInterface interface {
 	// nginx block for an ip that failed too many challenges, under two_step_ban_esculation
 	BlockIpForFailedChallenges(config *Config, ip string, domain string)
 	TooManyRequestsIpOnHost(config *Config, ip string, host string)
+	// a regex rule's decision for one ip on one host, never iptables
+	DecideIpOnHost(config *Config, ip string, host string, decision Decision)
 	LogRegexBan(config *Config, logTime time.Time, ip string, ruleName string, logLine string, decision Decision)
 	LogFailedChallengeBan(config *Config, ip string, challengeType string, host string, path string, tooManyFailedChallengesThreshold int,
 		userAgent string, decision Decision, method string)
@@ -390,6 +392,13 @@ func (b Banner) TooManyRequestsIpOnHost(config *Config, ip string, host string) 
 
 	expires := time.Now().Add(time.Duration(config.ExpiringDecisionTtlSeconds) * time.Second)
 	b.DecisionLists.UpdateByIpHost(config, ip, host, expires, TooManyRequests)
+}
+
+func (b Banner) DecideIpOnHost(config *Config, ip string, host string, decision Decision) {
+	log.Println("DecideIpOnHost", ip, host, decision)
+
+	expires := time.Now().Add(time.Duration(config.ExpiringDecisionTtlSeconds) * time.Second)
+	b.DecisionLists.UpdateByHostIp(config, ip, host, expires, decision, false, AltChaOptions{})
 }
 
 func (b Banner) IPSetAdd(config *Config, ip string) error {
