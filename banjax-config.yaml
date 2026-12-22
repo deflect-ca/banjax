@@ -136,7 +136,6 @@ per_site_regexes_with_rates:
 # challenge that solves on page load (AltChaChallenge, banjax_decision SiteWideAltChaChallenge).
 sitewide_altcha_list:
   example.com: block
-  localhost: block
   # one-click variant for supporting-containers/altcha-bot-tester
   altcha-click-test.banjax: no_block_click
 sitewide_sha_inv_list:
