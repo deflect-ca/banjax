@@ -10,7 +10,7 @@ global_decision_lists:
     - 8.8.8.8
 # These two should be the same,
 # if not, it will still work but API to query banned IP will be inconsistent
-expiring_decision_ttl_seconds: 300
+expiring_decision_ttl_seconds: 30
 iptables_ban_seconds: 10
 iptables_unbanner_seconds: 5
 kafka_brokers:
@@ -94,6 +94,7 @@ regexes_with_rates:
     rule: "All sites/GET on root: 22 req/10 sec"
     hosts_to_skip:
       localhost: true
+      spa-test.localhost: true  # its test page sends more than this
   - decision: allow
     hits_per_interval: 0
     interval: 1
@@ -116,6 +117,19 @@ per_site_regexes_with_rates:
       interval: 1
       regex: .*blockme.*
       rule: "instant block"
+  # used by supporting-containers/api-client-tester
+  api-test.banjax:
+    - decision: challenge
+      hits_per_interval: 0
+      interval: 1
+      regex: .*challenge-rule.*
+      rule: "api-test instant challenge"
+  api-mixed-test.banjax:
+    - decision: iptables_block
+      hits_per_interval: 0
+      interval: 1
+      regex: .*api/iptables-rule.*
+      rule: "api-mixed-test instant ban"
 # Like sitewide_sha_inv_list, but with the AltCha challenge, and checked first: a site in both
 # lists gets AltCha. block / no_block: whether too many failed challenges get the ip banned.
 # block_click / no_block_click: the same, but serving the one-click "I'm not a robot" checkbox
@@ -130,6 +144,34 @@ sitewide_sha_inv_list:
   foobar.com: no_block
   sub.localhost: no_block
   www.localhost: no_block
+  # used by supporting-containers/api-client-tester
+  api-test.banjax: block
+  api-mixed-test.banjax: block
+  # used by the test page http://spa-test.localhost/spa (supporting-containers/test-origin)
+  spa-test.localhost: block
+  api-test.localhost: block
+# Hosts that serve only API clients, which can't solve a challenge (false turns an entry off).
+# Challenges from any source are ignored there (the request goes on to the next check), kafka
+# challenge commands for them are dropped, their traffic never causes an iptables ban, and
+# rate limit 429s are JSON.
+api_domains:
+  api-test.banjax: true
+  api-test.localhost: true
+# API paths of sites that also serve pages, matched like sha_inv_path_exceptions; "/" covers
+# every path. Host-wide challenges (challenge_all, the sitewide lists) do not apply there, so
+# flooding of these paths must be handled by regex rules, rate_limit_ip or blocks. A client
+# challenged by name (ip, subnet, session, user agent) without a valid cookie gets no challenge
+# there, but only rate_limit_min_requests_per_minute requests per minute (per ip, per /64 for
+# IPv6), then a JSON 429. Their 403s and failed challenges never cause an iptables ban.
+api_paths:
+  api-mixed-test.banjax:
+    - /api
+  spa-test.localhost:
+    - /spa/api
+# The kafka rate_limit_ip command's requests_per_minute is clamped to these, on every request.
+# Defaults 30 and 600 when unset; banjax refuses a min above the max.
+rate_limit_min_requests_per_minute: 30
+rate_limit_max_requests_per_minute: 600
 server_log_file: /var/log/banjax/banjax-format.log
 banning_log_file: /etc/banjax/ban_ip_list.log
 too_many_failed_challenges_interval_seconds: 20

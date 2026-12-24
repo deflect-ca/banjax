@@ -1,0 +1,26 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SPA relay</title>
+<script>
+"use strict";
+// Runs fetches for spa.html from this host: a page elsewhere can't read banjax's own 429s here.
+const SITE_HOST = "spa-test.localhost";
+addEventListener("message", async (event) => {
+  if (new URL(event.origin).hostname !== SITE_HOST) return;
+  const { id, url, headers } = event.data;
+  let result;
+  try {
+    const response = await fetch(url, { headers, credentials: "omit", cache: "no-store" });
+    result = {
+      status: response.status,
+      decision: response.headers.get("X-Banjax-Decision"),
+      retryAfter: response.headers.get("Retry-After"),
+      body: await response.json().catch(() => null),
+    };
+  } catch (error) {
+    result = { status: 0, networkError: true };
+  }
+  event.source.postMessage({ id, result }, event.origin);
+});
+parent.postMessage({ ready: true }, "*");
+</script>

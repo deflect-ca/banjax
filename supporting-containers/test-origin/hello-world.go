@@ -7,6 +7,8 @@
 package main
 
 import (
+	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -276,6 +279,63 @@ func handleEcho(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true, "request": report})
 }
 
+//go:embed spa.html
+var spaPage []byte
+
+//go:embed spa-relay.html
+var spaRelayPage []byte
+
+const spaFramePage = `<!doctype html><meta charset="utf-8"><title>SPA frame</title><p id="spa-frame-ok">Origin page</p>`
+
+func htmlPage(page []byte) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
+		c.Data(http.StatusOK, "text/html; charset=utf-8", page)
+	}
+}
+
+// a page can't read whether its preflight got through, so the origin counts them
+var spaPreflights atomic.Int64
+
+func handleSPAData(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"ok": true, "preflights": spaPreflights.Load()})
+}
+
+var onePixelPNG, _ = base64.StdEncoding.DecodeString(
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+
+func spaAsset(contentType string, body []byte) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Data(http.StatusOK, contentType, body)
+	}
+}
+
+func spaCORS(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.Header("Vary", "Origin")
+	if origin := c.GetHeader("Origin"); spaOriginAllowed(origin) {
+		c.Header("Access-Control-Allow-Origin", origin)
+		c.Header("Access-Control-Allow-Headers", "X-SPA-Test")
+		c.Header("Access-Control-Expose-Headers", "X-Banjax-Decision")
+		// a cached preflight would never reach banjax
+		c.Header("Access-Control-Max-Age", "0")
+	}
+	if c.Request.Method == http.MethodOptions {
+		spaPreflights.Add(1)
+		c.AbortWithStatus(http.StatusNoContent)
+		return
+	}
+	c.Next()
+}
+
+func spaOriginAllowed(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	return u.Hostname() == "spa-test.localhost" || u.Hostname() == "api-test.localhost"
+}
+
 func main() {
 	r := gin.Default()
 	r.Static("/assets", "./assets")
@@ -290,6 +350,20 @@ func main() {
 	r.POST("/api/resources/reset", handleResetResources)
 	r.Any("/echo", handleEcho)
 
+	r.GET("/spa", htmlPage(spaPage))
+	r.GET("/spa/frame", htmlPage([]byte(spaFramePage)))
+	r.GET("/spa/relay", htmlPage(spaRelayPage))
+	// /spa/api is in api_paths, /spa/bg is not. No file extensions: nginx sends *.js, *.css and
+	// *.png straight to the origin, past banjax.
+	for _, prefix := range []string{"/spa/api", "/spa/bg"} {
+		group := r.Group(prefix, spaCORS)
+		group.OPTIONS("/data", func(c *gin.Context) {})
+		group.GET("/data", handleSPAData)
+	}
+	r.GET("/spa/bg/image", spaCORS, spaAsset("image/png", onePixelPNG))
+	r.GET("/spa/bg/script", spaCORS, spaAsset("application/javascript", []byte("void 0;\n")))
+	r.GET("/spa/bg/style", spaCORS, spaAsset("text/css", []byte("#none { color: inherit; }\n")))
+
 	r.NoRoute(func(c *gin.Context) {
 		c.Header("Cache-Control", "no-cache")
 		c.Header("Content-Type", "text/html; charset=utf-8")
@@ -298,6 +372,7 @@ func main() {
 		page = page + "<style>body{padding: 2em;background-color:rgb(236, 236, 226);}</style></head>"
 		page = page + "<body><img src=\"/assets/deflect_100.png\">"
 		page = page + "<h1>Requested URL: " + c.Request.URL.Path + "</h1>"
+		page = page + "<p><a href=\"http://spa-test.localhost/spa\">API traffic test page</a></p>"
 		page = page + "Banjax test-origin @ " + time.Now().UTC().Format("15:04:05") + " UTC+0</body>"
 		c.String(404, page)
 	})

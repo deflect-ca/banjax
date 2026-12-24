@@ -134,6 +134,10 @@ type Config struct {
 	AltChaCost                                   int    `yaml:"altcha_cost"`       // PBKDF2 iterations per attempt; 0 means AltChaDefaultCost
 	AltChaChallengeHTML                          string `yaml:"altcha_challenge_html"`
 	AltChaChallengerBytes                        []byte
+	APIDomains                                   map[string]bool     `yaml:"api_domains"`
+	APIPaths                                     map[string][]string `yaml:"api_paths"`
+	RateLimitMinRequestsPerMinute                int                 `yaml:"rate_limit_min_requests_per_minute"`
+	RateLimitMaxRequestsPerMinute                int                 `yaml:"rate_limit_max_requests_per_minute"`
 	// IPs (or CIDR ranges) that banjax never blocks (nginx 403 or iptables) or rate limits
 	// (429), whatever decided it: kafka commands, regex rules, failed challenges, or the static
 	// ip and user agent lists. Challenges still apply to them.
@@ -302,6 +306,10 @@ type MetricsLogLine struct {
 	LenIpToRegexStates               int
 	LenFailedChallengeStates         int
 	LenAltChaFailedChallengeStates   int
+	LenExpiringRateLimits            int
+	LenRateLimitWindows              int
+	XHRChallenges                    uint64
+	XHRChallengesBadCookie           uint64
 }
 
 func WriteMetricsToEncoder(
@@ -317,6 +325,7 @@ func WriteMetricsToEncoder(
 	lenFailedChallengeStates := failedChallengeStates.Len()
 	lenExpiringAltChaChallenges, lenExpiringAltChaClickChallenges := decisionLists.MetricsAltChaChallenges()
 	lenAltChaFailedChallengeStates := altchaFailedChallengeStates.Len()
+	lenExpiringRateLimits, lenRateLimitWindows := decisionLists.MetricsRateLimits()
 
 	metricsLogLine := MetricsLogLine{
 		Time:                             time.Now().Format(time.RFC1123),
@@ -334,6 +343,10 @@ func WriteMetricsToEncoder(
 		LenIpToRegexStates:               lenRegexStates,
 		LenFailedChallengeStates:         lenFailedChallengeStates,
 		LenAltChaFailedChallengeStates:   lenAltChaFailedChallengeStates,
+		LenExpiringRateLimits:            lenExpiringRateLimits,
+		LenRateLimitWindows:              lenRateLimitWindows,
+		XHRChallenges:                    xhrChallengeCounters.total.Load(),
+		XHRChallengesBadCookie:           xhrChallengeCounters.badCookie.Load(),
 	}
 
 	err := metricsLogEncoder.Encode(metricsLogLine)

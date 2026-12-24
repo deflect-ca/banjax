@@ -26,6 +26,7 @@ const fixtureConfigTestReloadCIDR = "./fixtures/banjax-config-test-reload-cidr.y
 const fixtureConfigTestPersiteFail = "./fixtures/banjax-config-test-persite-fail.yaml"
 const fixtureConfigTestUA = "./fixtures/banjax-config-test-ua.yaml"
 const fixtureConfigTestDeflectChallenge = "./fixtures/banjax-config-test-deflect-challenge.yaml"
+const fixtureConfigTestAPITraffic = "./fixtures/banjax-config-test-api-traffic.yaml"
 
 var tmpDir string
 var configFile string
@@ -176,6 +177,10 @@ func httpRequest(client *http.Client, resource TestResource, t testing.TB) *http
 
 	for key, values := range resource.headers {
 		for _, value := range values {
+			// net/http sends req.Host and ignores a Host header
+			if key == "Host" {
+				req.Host = value
+			}
 			req.Header.Set(key, value)
 		}
 	}

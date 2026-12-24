@@ -182,6 +182,24 @@ func load(path string, restartTime int, standaloneTesting bool, debug bool) (*Co
 		config.TooMany403BanThreshold = TooMany403BanDefaultThreshold
 	}
 
+	if config.RateLimitMinRequestsPerMinute <= 0 {
+		config.RateLimitMinRequestsPerMinute = RateLimitDefaultMinRequestsPerMinute
+	}
+	if config.RateLimitMaxRequestsPerMinute <= 0 {
+		config.RateLimitMaxRequestsPerMinute = RateLimitDefaultMaxRequestsPerMinute
+	}
+	if config.RateLimitMinRequestsPerMinute > config.RateLimitMaxRequestsPerMinute {
+		return nil, fmt.Errorf("rate_limit_min_requests_per_minute (%d) is above rate_limit_max_requests_per_minute (%d)",
+			config.RateLimitMinRequestsPerMinute, config.RateLimitMaxRequestsPerMinute)
+	}
+	for host, entries := range config.APIPaths {
+		for _, entry := range entries {
+			if _, ok := canonicalExceptionRule(entry); !ok {
+				log.Printf("CONFIG: ignoring api_paths entry %q for %q: no canonical form", entry, host)
+			}
+		}
+	}
+
 	if config.PasswordProtectedPathHTML != "" {
 		log.Printf("INIT: Reading Password protected path HTML from %s", config.PasswordProtectedPathHTML)
 		passwordPageBytes, err := os.ReadFile(config.PasswordProtectedPathHTML)
