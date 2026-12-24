@@ -7,12 +7,14 @@
 package internal
 
 import (
+	"errors"
 	"net/url"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gonetx/ipset"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -149,7 +151,7 @@ func TestRateLimitIP(t *testing.T) {
 	t.Run("an api path request counted by the limit is not counted again", func(t *testing.T) {
 		h := newXHRHarness(t, apiTestConfig(""))
 		sendRateLimit(h, apiMixedHost, 5)
-		h.decisionLists.UpdateByHost(h.config, apiMixedHost, time.Now().Add(time.Hour), Challenge, true, AltChaOptions{})
+		h.decisionLists.Update(h.config, xhrTestIp, time.Now().Add(time.Hour), Challenge, true, apiMixedHost, AltChaOptions{})
 		for i := 0; i < 5; i++ {
 			_, _, result := h.servePath(apiMixedHost, "/api/x", curlHeaders)
 			assert.Equal(t, APIPathChallengeRateLimitPassed, result.DecisionListResult, i)
@@ -290,6 +292,56 @@ func TestRateLimitAdmin(t *testing.T) {
 		assertCleared(t, lists)
 	})
 
+	stored := func(lists *DynamicDecisionLists) *DynamicDecisionLists {
+		lists.Update(&Config{}, "1.2.3.4", time.Now().Add(time.Hour), IptablesBlock, false, apiPageHost, AltChaOptions{})
+		return lists
+	}
+	for name, lists := range map[string]*DynamicDecisionLists{
+		"unban clears a stored iptables block whose ipset entry expired":               stored(NewDynamicDecisionLists()),
+		"unban clears a stored iptables block and the limit, with no ipset entry left": stored(limited("1.2.3.4")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, body := postUnban(t, newUnbanTestRouter(lists), url.Values{"ip": {"1.2.3.4"}})
+			assert.Equal(t, 200, code)
+			assert.Equal(t, "IptablesBlock", body["decision"])
+			_, ok := lists.Check("", "1.2.3.4")
+			assert.False(t, ok)
+			assertCleared(t, lists)
+		})
+	}
+
+	t.Run("unban reports an ipset failure and keeps what is stored", func(t *testing.T) {
+		gin.SetMode(gin.TestMode)
+		lists := stored(limited("1.2.3.4"))
+		holder := &ConfigHolder{}
+		holder.config.Store(&Config{})
+		router := gin.New()
+		router.POST("/unban", unbanHandler(holder, lists, &ipsetFailingBanner{}))
+
+		code, body := postUnban(t, router, url.Values{"ip": {"1.2.3.4"}})
+
+		assert.Equal(t, 500, code)
+		assert.Equal(t, false, body["unban"])
+		_, ok := lists.Check("", "1.2.3.4")
+		assert.True(t, ok)
+		_, limitedStill := lists.CheckRateLimit("1.2.3.4", apiPageHost)
+		assert.True(t, limitedStill)
+	})
+
+	t.Run("the ipset is only asked to remove IPv4", func(t *testing.T) {
+		set := &recordingIPSet{}
+		banner := Banner{IPSetInstance: set}
+		assert.Nil(t, banner.IPSetDel("2001:db8::1"))
+		assert.Nil(t, banner.IPSetDel("1.2.3.4"))
+		assert.Equal(t, []string{"1.2.3.4"}, set.deleted)
+	})
+
+	t.Run("unban of an ip with nothing stored is still refused", func(t *testing.T) {
+		code, body := postUnban(t, newUnbanTestRouter(NewDynamicDecisionLists()), url.Values{"ip": {"1.2.3.4"}})
+		assert.Equal(t, 400, code)
+		assert.Equal(t, "ip is not banned", body["error"])
+	})
+
 	t.Run("banned lists and the dump show the limit", func(t *testing.T) {
 		lists := limited("1.2.3.4")
 		entries := lists.CheckByDomain(apiPageHost)
@@ -313,3 +365,18 @@ func TestRateLimitAdmin(t *testing.T) {
 type ipsetBannedBanner struct{ ipsetRecordingBanner }
 
 func (b *ipsetBannedBanner) IPSetTest(config *Config, ip string) bool { return true }
+
+// as the production Banner when the ipset command fails: IPSetTest can only say false
+type ipsetFailingBanner struct{ MockBanner }
+
+func (b *ipsetFailingBanner) IPSetDel(ip string) error { return errors.New("ipset failed") }
+
+type recordingIPSet struct {
+	ipset.IPSet
+	deleted []string
+}
+
+func (s *recordingIPSet) Del(entry string, options ...ipset.Option) error {
+	s.deleted = append(s.deleted, entry)
+	return nil
+}

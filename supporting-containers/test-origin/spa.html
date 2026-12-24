@@ -213,12 +213,19 @@ const siteData = () => get(SITE + "/spa/bg/data");
 const sitePathData = () => get(SITE + "/spa/api/data");
 const apiData = () => getFromApiHost(API + "/spa/api/data");
 
+// The sitewide challenge does not apply on an API path: only a challenge of the client's own puts
+// it on the budget. The "instant challenge" regex rule gives it one, for 30 seconds.
+async function ownChallenge() {
+  await get(SITE + "/spa/api/challengeme");
+  return waitFor(() => noCookie(sitePathData), (r) => r.decision !== "APIPathChallengeSkipped", 8, "no challenge of its own");
+}
+
 async function freshBudget(note) {
-  const r = await noCookie(sitePathData);
+  const r = await ownChallenge();
   if (r.decision !== "APIPathChallengeRateLimited") return r;
   note(`budget already spent, waiting ${r.body.retry_after}s`);
   await sleep(r.body.retry_after * 1000 + 500);
-  return noCookie(sitePathData);
+  return ownChallenge();
 }
 
 function loadElement(tag, attribute, path) {
@@ -336,13 +343,13 @@ const groups = [
     } },
   ] },
   { title: "API path (api_paths)", tests: [
-    { name: "No cookie", expect: "200 APIPathChallengeRateLimitPassed instead of a challenge", run: async (note) => {
-      const r = await freshBudget(note);
+    { name: "No cookie", expect: "200 APIPathChallengeSkipped: the sitewide challenge does not apply here", run: async (note) => {
+      note("waiting for any challenge of your own to expire");
+      const r = await waitFor(() => noCookie(sitePathData), (r) => r.decision === "APIPathChallengeSkipped", 35, "still challenged by name");
       check("status", 200, r.status);
-      check("decision", "APIPathChallengeRateLimitPassed", r.decision);
       return show(r);
     } },
-    { name: `No cookie, over ${BUDGET} requests a minute`, expect: "429 JSON too_many_requests; with a cookie still 200", run: async (note) => {
+    { name: `No cookie, challenged by name, over ${BUDGET} requests a minute`, expect: "429 JSON too_many_requests; with a cookie still 200", run: async (note) => {
       await freshBudget(note);
       const r = await noCookie(async () => {
         for (let i = 0; i <= BUDGET; i++) {

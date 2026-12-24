@@ -158,9 +158,11 @@ api_domains:
   api-test.banjax: true
   api-test.localhost: true
 # API paths of sites that also serve pages, matched like sha_inv_path_exceptions; "/" covers
-# every path. A challenged client without a valid cookie gets no challenge there, but only
-# rate_limit_min_requests_per_minute requests per minute (per ip, per /64 for IPv6), then a
-# JSON 429. Their 403s and failed challenges never cause an iptables ban.
+# every path. Host-wide challenges (challenge_all, the sitewide lists) do not apply there, so
+# flooding of these paths must be handled by regex rules, rate_limit_ip or blocks. A client
+# challenged by name (ip, subnet, session, user agent) without a valid cookie gets no challenge
+# there, but only rate_limit_min_requests_per_minute requests per minute (per ip, per /64 for
+# IPv6), then a JSON 429. Their 403s and failed challenges never cause an iptables ban.
 api_paths:
   api-mixed-test.banjax:
     - /api

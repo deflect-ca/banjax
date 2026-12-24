@@ -13,8 +13,10 @@ sitewide_sha_inv_list:
   mixed.example.test: block
 too_many_failed_challenges_interval_seconds: 60
 too_many_failed_challenges_threshold: 3
-# block decision
+# block decision, and a challenge that names the client
 global_decision_lists:
+  challenge:
+    - 198.19.0.0/16
   nginx_block:
     - 198.18.0.0/16
 too_many_403_ban_to_iptables_ban: true

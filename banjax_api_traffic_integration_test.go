@@ -70,6 +70,11 @@ func (k trafficKind) send(t *testing.T, ip string, pathSuffix string, cookie str
 	return trafficAnswer{resp.StatusCode, resp.Header.Get("X-Banjax-Decision"), resp.Header, string(body)}
 }
 
+// in the fixture's challenge subnet
+func ownChallengeIP() string {
+	return fmt.Sprintf("198.19.%d.%d", rand.Intn(256), rand.Intn(256))
+}
+
 // "" when ip has no expiring decision; IptablesBlock is what puts it in the ipset in production
 func storedDecision(t *testing.T, ip string, host string) string {
 	t.Helper()
@@ -118,8 +123,19 @@ func TestAPITrafficDecisions(t *testing.T) {
 			assert.Equal(t, "", storedDecision(t, ip, apiOnlyHost))
 		})
 
-		t.Run(apiPathTraffic.name+" gets a request budget and then a JSON 429", func(t *testing.T) {
+		t.Run(apiPathTraffic.name+" skips the sitewide challenge", func(t *testing.T) {
 			ip := randomIP()
+			for i := 0; i < threshold+2; i++ {
+				answer := apiPathTraffic.send(t, ip, "", "")
+				assert.Equal(t, 200, answer.status)
+				assert.Equal(t, "APIPathChallengeSkipped", answer.decision)
+				assert.Equal(t, "@access_granted", answer.header.Get("X-Accel-Redirect"))
+			}
+			assert.Equal(t, "", storedDecision(t, ip, mixedHost))
+		})
+
+		t.Run(apiPathTraffic.name+" with a challenge of its own gets a request budget and then a JSON 429", func(t *testing.T) {
+			ip := ownChallengeIP()
 			for i := 0; i < threshold; i++ {
 				answer := apiPathTraffic.send(t, ip, "", "")
 				assert.Equal(t, 200, answer.status)
@@ -163,6 +179,9 @@ func TestAPITrafficDecisions(t *testing.T) {
 		for _, kind := range []trafficKind{apiPathTraffic, browserTraffic, pageTraffic} {
 			t.Run(kind.name+" passes with a valid cookie", func(t *testing.T) {
 				ip := randomIP()
+				if kind.name == apiPathTraffic.name {
+					ip = ownChallengeIP() // under the sitewide list alone it needs no cookie
+				}
 				cookie := internal.SolveChallengeForTesting(internal.NewChallengeCookie("secret", 14400, ip))
 				for i := 0; i < threshold+2; i++ {
 					assert.Equal(t, 200, kind.send(t, ip, "", cookie).status)

@@ -12,16 +12,22 @@ api_request = api_domain or api_path
 challenge_owed = False
 
 # In every branch below that would call send_or_validate_challenge() or
-# send_or_validate_altcha_challenge() (not the password page):
-#   if preflight or api_domain: skip it and go on to the next check
-#   if api_path and the request has no valid cookie for that challenge:
+# send_or_validate_altcha_challenge() (not the password page), a challenge is either host-wide
+# (Kafka challenge_all / altcha_challenge_all, sitewide_altcha_list, sitewide_sha_inv_list) or
+# names the client (the static IP and User-Agent lists, and the expiring session, User-Agent,
+# IP, IP+host and subnet decisions).
+#   if preflight, or api_domain, or (api_path and the challenge is host-wide):
+#       skip it and go on to the next check
+#   else if api_path and the request has no valid cookie for that challenge:
 #       challenge_owed = True, skip it and go on to the next check
-# For the expiring lists this comes after per_site_sha_inv_path_exceptions and the
-# sites_to_disable_baskerville skip, and for the sitewide lists after their path exceptions,
-# so those grant or skip as for any other client, except that once challenge_owed is set a path
-# exception no longer grants, and a cookie for a later challenge no longer passes: the request
-# stays on the budget. A sha-inv challenge accepts a valid sha-inv
-# or AltCha cookie, an AltCha challenge only a valid AltCha cookie.
+# The first skip comes before per_site_sha_inv_path_exceptions, the
+# sites_to_disable_baskerville check and the sitewide path exceptions, so no exception grants
+# early and a later block still applies.
+# The second, for a challenge that names the client, comes after the exceptions and the
+# baskerville skip of the expiring lists, so those grant or skip as for any other client,
+# except that once challenge_owed is set a path exception no longer grants, and a cookie for a
+# later challenge no longer passes: the request stays on the budget. A sha-inv challenge accepts
+# a valid sha-inv or AltCha cookie, an AltCha challenge only a valid AltCha cookie.
 
 if has_valid_password_cookie():
     return access_granted()
@@ -104,7 +110,7 @@ if decision == Challenge:
 if decision in [NginxBlock, IptablesBlock]:
     # [...] same as above, falling through to the host check below
 
-decision = expiring_host_decision_lists[requested_host]
+decision = expiring_host_decision_lists[requested_host]  # challenge_all: host-wide
 if decision == Challenge:
     # [...] same as above, falling through to the IP check below
 
@@ -133,7 +139,8 @@ if decision in [NginxBlock, IptablesBlock]:
     else:
         return access_denied()
 
-# sitewide_altcha_list is checked first, so a site listed in both gets the AltCha challenge
+# sitewide_altcha_list is checked first, so a site listed in both gets the AltCha challenge.
+# Both sitewide lists are host-wide: preflights, API domains and API paths skip them
 if sitewide_altcha_list[requested_host]:
     # block, no_block, block_click or no_block_click: fail_action Block or Allow, and _click
     # makes it an AltChaClickChallenge (one-click checkbox) instead of an AltChaChallenge
@@ -160,7 +167,9 @@ if challenge_owed:
     if window[key, requested_host].count_request(limit=rate_limit_min_requests_per_minute):
         return access_granted()  # APIPathChallengeRateLimitPassed
     return too_many_requests()   # APIPathChallengeRateLimited
-return access_granted()          # APIDomainChallengeSkipped if a challenge was skipped there
+# if a challenge was skipped: CORSPreflightException, APIDomainChallengeSkipped or
+# APIPathChallengeSkipped
+return access_granted()
 ```
 
 The IP-based decision lists are populated from:
@@ -480,9 +489,18 @@ cuts them off from every site on the edge. What each kind of request gets:
 
 | | `api_domains` host | `api_paths` path | other path, browser subresource | page |
 | --- | --- | --- | --- | --- |
-| challenge decision | ignored, later checks apply | valid cookie passes; otherwise later checks, then the request budget | valid cookie passes; otherwise 429 `challenge_required` | challenge page |
+| host-wide challenge (`challenge_all`, sitewide lists) | ignored, later checks apply | ignored, later checks apply | valid cookie passes; otherwise 429 `challenge_required` | challenge page |
+| challenge naming the client (IP, subnet, session, User-Agent) | ignored, later checks apply | valid cookie passes; otherwise later checks, then the request budget | valid cookie passes; otherwise 429 `challenge_required` | challenge page |
 | block | 403 | 403 | 403 | 403 |
 | those 403s count toward `too_many_403_ban_*` | no | no | no | yes |
+
+A host-wide challenge names no client. Putting every client of an API path on a budget for it would
+make all app users behind one carrier NAT address share that budget, so it does not apply there
+(`X-Banjax-Decision: APIPathChallengeSkipped` when nothing else decides). The trade-off: under
+`challenge_all` or a sitewide challenge, requests to `api_paths` are not slowed down unless something
+names the client, so a flood of those paths has to be handled by regex rules, `rate_limit_ip` or
+blocks. A static or expiring challenge for the client's IP, subnet (which counts as the IP's own),
+session or User-Agent still puts it on the budget.
 
 The request budget is `rate_limit_min_requests_per_minute` per client per host, in fixed 60 second
 windows: exactly N requests pass and the next is refused. IPv4 clients are counted by address, IPv6
@@ -508,6 +526,8 @@ on a site in `sites_to_rate_limit_global_allowlist` keeps getting TooManyRequest
 
 Limits of this design:
 
+  * a host-wide challenge does not protect `api_paths`: only regex rules, `rate_limit_ip`, blocks
+    and challenges naming the client do,
   * an iptables ban earned on another site still covers the whole edge, API traffic included,
   * the browser headers that mark a subresource can be forged: a blocked client that sends them keeps
     getting 403s, on any site, but `too_many_403_ban_*` no longer escalates it to iptables,
@@ -575,6 +595,8 @@ is meant for verified bots, which share their IPs across every site:
 
 `/unban` and Kafka `clear_rules` for an IP also clear its IP+site entries, its `rate_limit_ip` limits on
 every host and its windows (for IPv6 also the /64 window), including for a client that is only over the
-`api_paths` budget. `/unban` still removes an iptables ban when the
-only list entry is a rate limit. `/banned?domain=` lists limits as type `rate_limit`, and `/is_banned`
+`api_paths` budget. `/unban` for an IP answers 400 `ip is not banned` only when it finds nothing at
+all: no list entry, rate limit, window or ipset entry. So it also removes a stored IptablesBlock
+whose ipset entry has already expired, and an iptables ban when the only list entry is a rate
+limit. If ipset fails it answers 500 and keeps the entries, so the ban stays on record. `/banned?domain=` lists limits as type `rate_limit`, and `/is_banned`
 reports one when it finds nothing else.

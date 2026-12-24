@@ -114,8 +114,21 @@ api_domain_iptables_rule() {
     expect "another site" 200 "$CODE"
 }
 
+api_path_sitewide() {
+    local i
+    for i in 1 2 3 4 5 6; do
+        request "$MIXED_HOST" /api/resources
+        expect "request $i status" 200 "$CODE"
+        expect "request $i decision" APIPathChallengeSkipped "$DECISION"
+    done
+}
+
+# The global "challengeme" rule gives this client a challenge of its own, for
+# expiring_decision_ttl_seconds: the budget has to be spent within that.
 api_path_budget() {
     local i
+    request "$MIXED_HOST" /api/challengeme
+    sleep 2
     for ((i = 1; i <= MIN_REQUESTS_PER_MINUTE; i++)); do
         request "$MIXED_HOST" /api/resources
         expect "request $i status" 200 "$CODE"
@@ -179,6 +192,7 @@ fi
 run_case api-domain-skips-challenge "a native client on an API domain is never challenged" api_domain_skips_challenge
 run_case api-domain-challenge-rule "a challenge regex rule becomes a 429, on that domain only" api_domain_challenge_rule
 run_case api-domain-iptables-rule "an iptables regex rule becomes a 403, on that domain only" api_domain_iptables_rule
+run_case api-path-sitewide "a sitewide challenge does not apply on an API path" api_path_sitewide
 run_case api-path-budget "a challenged native client on an API path gets a budget, then 429" api_path_budget
 run_case api-path-iptables-rule "an iptables regex rule on an API path becomes a 403" api_path_iptables_rule
 run_case browser-call-not-banned "a challenged background browser call gets a 429 JSON and no ban" browser_call_not_banned

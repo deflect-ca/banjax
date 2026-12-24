@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -415,7 +416,11 @@ func (b Banner) IPSetList() (*ipset.Info, error) {
 }
 
 func (b Banner) IPSetDel(ip string) error {
-	return b.IPSetInstance.Del(ip)
+	// the set holds IPv4 only, and ipset answers an IPv6 entry with an error, not "not found"
+	if addr, err := netip.ParseAddr(ip); err == nil && !addr.Unmap().Is4() {
+		return nil
+	}
+	return b.IPSetInstance.Del(ip, ipset.Exist(true)) // an entry that already expired is no error
 }
 
 // UnbanProtectedIPs removes protected ips from the iptables ipset, for ips that were banned

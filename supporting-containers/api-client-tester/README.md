@@ -28,6 +28,9 @@ rate_limit_min_requests_per_minute: 30
 sitewide_sha_inv_list:
   api-test.banjax: block
   api-mixed-test.banjax: block
+expiring_decision_ttl_seconds: 30
+regexes_with_rates:              # the "instant challenge" rule
+  - {decision: challenge, hits_per_interval: 0, interval: 1, regex: .*challengeme.*, rule: "instant challenge"}
 per_site_regexes_with_rates:     # one rule per host, see banjax-config.yaml
   api-test.banjax: ...
   api-mixed-test.banjax: ...
@@ -40,7 +43,8 @@ per_site_regexes_with_rates:     # one rule per host, see banjax-config.yaml
 | `api-domain-skips-challenge` | native client on an API domain under a sitewide challenge | no |
 | `api-domain-challenge-rule` | native client that trips a `challenge` regex rule on an API domain | yes, 429 JSON on that domain only |
 | `api-domain-iptables-rule` | native client that trips an `iptables_block` rule on an API domain, then keeps calling | yes, 403 on that domain only, never iptables |
-| `api-path-budget` | native client on an API path of a challenged site | only over the budget, 429 JSON |
+| `api-path-sitewide` | native client on an API path of a site under a sitewide challenge | no |
+| `api-path-budget` | native client on an API path that has a challenge of its own (it trips the `challengeme` rule first) | only over the budget, 429 JSON |
 | `api-path-iptables-rule` | native client that trips an `iptables_block` rule on an API path, then keeps calling | yes, 403, never iptables |
 | `browser-call-not-banned` | `fetch()` headers on a path outside `api_paths` | yes, 429 `challenge_required`, never banned |
 | `page-still-banned` | client that ignores the challenge page | yes, banned as before |
