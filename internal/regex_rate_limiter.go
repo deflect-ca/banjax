@@ -267,7 +267,10 @@ func applyRegexToLog(
 
 	// verified bots share their ips across every site, so count their hits per site
 	stateKey := ipString
-	if globalAllowlisted {
+	apiDomain := config.IsAPIDomain(urlString)
+	apiPathBan := !apiDomain && regexWithRate.Decision == IptablesBlock && config.isAPIPathLogLine(urlString, timeIpRest[2])
+	// API hits are counted apart too, so that they can't bring a page view closer to an iptables ban
+	if globalAllowlisted || apiDomain || apiPathBan {
 		stateKey = ipString + "|" + urlString
 	}
 
@@ -283,6 +286,12 @@ func applyRegexToLog(
 		if rateLimitOnHost {
 			decision = TooManyRequests
 		}
+		// API clients can't solve a challenge, and must not be cut off with iptables
+		if (apiDomain || apiPathBan) && decision == IptablesBlock {
+			decision = NginxBlock
+		} else if apiDomain && (decision == Challenge || decision.IsAltCha()) {
+			decision = TooManyRequests
+		}
 		if decision.IsDenial() && config.IsProtectedIP(ipString) {
 			// never blocked or rate limited, so there is no ban to apply or log
 			if config.Debug {
@@ -292,6 +301,8 @@ func applyRegexToLog(
 		}
 		if rateLimitOnHost {
 			banner.TooManyRequestsIpOnHost(config, ipString, urlString)
+		} else if apiDomain {
+			banner.DecideIpOnHost(config, ipString, urlString, decision)
 		} else {
 			banner.BanOrChallengeIp(config, ipString, decision, urlString)
 		}

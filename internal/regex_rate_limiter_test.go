@@ -49,6 +49,11 @@ func (mb *MockBanner) TooManyRequestsIpOnHost(config *Config, ip string, host st
 	mb.tooManyRequestsHost = host
 }
 
+func (mb *MockBanner) DecideIpOnHost(config *Config, ip string, host string, decision Decision) {
+	mb.bannedIp = ip
+	mb.bannedDecision = decision
+}
+
 func (mb *MockBanner) LogFailedChallengeBan(
 	config *Config,
 	ip string,

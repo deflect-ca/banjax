@@ -6,7 +6,7 @@ without needing baskerville running. Useful for exercising
 `block_subnet`, `challenge_subnet`, `block_session`, `challenge_session`,
 `challenge_all`, `block_ua`, `challenge_ua`, `altcha_challenge_ip`,
 `altcha_challenge_subnet`, `altcha_challenge_session`, `altcha_challenge_all`,
-`altcha_challenge_ua`, `clear_rules`.
+`altcha_challenge_ua`, `rate_limit_ip`, `clear_rules`.
 
 The message JSON matches the `commandMessage` struct banjax's kafka reader
 unmarshals, so what you send here is exactly what banjax would receive from
@@ -35,6 +35,7 @@ docker compose run --rm kafka-cmd-tester -cmd altcha_challenge_ua -ua 'curl/7.68
 docker compose run --rm kafka-cmd-tester -cmd altcha_challenge_all -host localhost -altcha-max-number 20000
 docker compose run --rm kafka-cmd-tester -cmd altcha_challenge_all -host localhost -altcha-click
 docker compose run --rm kafka-cmd-tester -cmd altcha_challenge_all -host localhost -altcha-force-new
+docker compose run --rm kafka-cmd-tester -cmd rate_limit_ip -value 192.168.65.1 -host localhost -requests-per-minute 60
 docker compose run --rm kafka-cmd-tester -cmd clear_rules -host localhost
 docker compose run --rm kafka-cmd-tester -cmd clear_rules -value 192.168.65.1 -session-id 'Qe5jhD1T6K8AAAAAapmM0w=='
 docker compose run --rm kafka-cmd-tester -cmd clear_rules -ua 'curl/7.68.0'
@@ -44,6 +45,12 @@ docker compose run --rm kafka-cmd-tester -cmd clear_rules -value 192.168.65.0/24
 
 `block_ip`/`challenge_ip`/`altcha_challenge_ip` only challenge or block the
 IP on the `-host` they were sent for; the same IP is unaffected on other hosts.
+
+`rate_limit_ip` limits the IP to `-requests-per-minute` requests a minute on the
+`-host`, with a 429 beyond that. Banjax clamps the value to its
+`rate_limit_min_requests_per_minute` and `rate_limit_max_requests_per_minute`.
+A later command for the same IP and host replaces the rate and the TTL, higher or
+lower. `clear_rules` `-value` removes it.
 
 `block_subnet`/`challenge_subnet` work like `block_ip`/`challenge_ip` (same
 TTL config), but `-value` is an IPv4 subnet in CIDR notation and the decision
@@ -124,11 +131,12 @@ read that file).
 
 | Flag | Purpose |
 | --- | --- |
-| `-cmd` | required: `block_ip`, `challenge_ip`, `block_subnet`, `challenge_subnet`, `block_session`, `challenge_session`, `challenge_all`, `block_ua`, `challenge_ua`, `altcha_challenge_ip`, `altcha_challenge_subnet`, `altcha_challenge_session`, `altcha_challenge_all`, `altcha_challenge_ua`, or `clear_rules` |
-| `-host` | site; required for `*_ip`, `*_all` and `*_ua` commands, optional for `clear_rules` |
+| `-cmd` | required: `block_ip`, `challenge_ip`, `block_subnet`, `challenge_subnet`, `block_session`, `challenge_session`, `challenge_all`, `block_ua`, `challenge_ua`, `altcha_challenge_ip`, `altcha_challenge_subnet`, `altcha_challenge_session`, `altcha_challenge_all`, `altcha_challenge_ua`, `rate_limit_ip`, or `clear_rules` |
+| `-host` | site; required for `*_ip` (including `rate_limit_ip`), `*_all` and `*_ua` commands, optional for `clear_rules` |
 | `-value` | IP address (IPv4 CIDR for `*_subnet`); required for `*_ip`, `*_subnet` and `*_session` commands (including the `altcha_challenge_*` ones), optional for `clear_rules` |
 | `-session-id` | required for `*_session` commands, optional for `clear_rules` |
 | `-ua` | exact User-Agent string; required for `*_ua` commands, optional for `clear_rules` (at least one of `-host`/`-value`/`-session-id`/`-ua` is required) |
+| `-requests-per-minute` | required for `rate_limit_ip`, rejected for other commands; an explicit 0 is sent |
 | `-ttl` | TTL override in seconds (omitted by default, banjax falls back to its own config) |
 | `-altcha-click` | `altcha_challenge_*` only: serve the one-click checkbox challenge instead of the default one that solves on page load (sends `"altcha_click": true`) |
 | `-altcha-force-new` | `altcha_challenge_*` only: reject Altcha cookies minted before this command, forcing clients to solve a new challenge (sends `"altcha_force_new": true`) |

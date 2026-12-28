@@ -260,6 +260,9 @@ func RunHttpServer(
 			expiringDecision, ok = hostIpDecision, true
 		}
 		if !ok {
+			expiringDecision, ok = dynamicDecisionLists.CheckAnyRateLimit(ip)
+		}
+		if !ok {
 			// not found in expiring list, but maybe still banned at ipset level
 			c.JSON(200, gin.H{
 				"ip":               ip,
@@ -418,9 +421,15 @@ func unbanHandler(
 			// a globally allowlisted ip is only ever rate limited per host
 			decision, ok = dynamicDecisionLists.CheckAnyByIpHost(ip)
 		}
-		if !ok || decision.Decision == IptablesBlock {
+		rateLimitOnly := false
+		if !ok {
+			decision, ok = dynamicDecisionLists.CheckAnyRateLimit(ip)
+			rateLimitOnly = ok || dynamicDecisionLists.HasRateLimitWindow(ip)
+		}
+		// a rate limit must not hide an ipset ban
+		if !ok || rateLimitOnly || decision.Decision == IptablesBlock {
 			// not found in expiring list, but maybe still banned at ipset level
-			if !banner.IPSetTest(config, ip) {
+			if !ok && !rateLimitOnly && !banner.IPSetTest(config, ip) {
 				c.JSON(400, gin.H{
 					"ip":                     ip,
 					"found_in_decision_list": ok,
@@ -430,9 +439,9 @@ func unbanHandler(
 				})
 				return
 			}
-			// attempt to remove from ipset
-			err := banner.IPSetDel(ip)
-			if err != nil {
+			// IPSetTest also says false when ipset fails, so remove whatever it said: only the
+			// error from IPSetDel shows that the ban may still be there
+			if err := banner.IPSetDel(ip); err != nil {
 				c.JSON(500, gin.H{
 					"ip":                     ip,
 					"found_in_decision_list": ok,
@@ -445,9 +454,7 @@ func unbanHandler(
 		}
 		// if found, remove from expiring lists (ip, kafka ip+host and allowlist ip+host), whether
 		// its nginx or iptables ban
-		if ok {
-			dynamicDecisionLists.RemoveByIp(ip)
-		}
+		dynamicDecisionLists.RemoveByIp(ip)
 		c.JSON(200, gin.H{
 			"ip":                     ip,
 			"found_in_decision_list": ok,
@@ -520,11 +527,26 @@ func tooManyRequests(
 	expires time.Time) {
 	c.Header("X-Banjax-Decision", decisionListResultString)
 	c.Header("Cache-Control", "no-cache,no-store")
-	if retryAfterSeconds := retryAfterSeconds(expires); retryAfterSeconds > 0 {
-		c.Header("Retry-After", fmt.Sprintf("%d", retryAfterSeconds))
+	requestedHost := c.Request.Header.Get("X-Requested-Host")
+	isAPI := config.IsAPIRequest(requestedHost, c.Request.Header.Get("X-Requested-Path"))
+	retryAfter := retryAfterSeconds(expires)
+	if isAPI {
+		retryAfter = max(retryAfter, 1)
+	}
+	if retryAfter > 0 {
+		c.Header("Retry-After", fmt.Sprintf("%d", retryAfter))
 	}
 	sessionCookieEndPoint(c, config)
-	c.Data(429, "text/html", applyArgsToTooManyRequestsPage(config, c.Request.Header.Get("X-Requested-Host")))
+	if isAPI {
+		allowRequestedHostOrigin(c)
+		c.JSON(429, TooManyRequestsResponse{
+			Error:      "too_many_requests",
+			Message:    "Too many requests. Wait before retrying.",
+			RetryAfter: retryAfter,
+		})
+	} else {
+		c.Data(429, "text/html", applyArgsToTooManyRequestsPage(config, requestedHost))
+	}
 	c.Abort()
 }
 
@@ -690,6 +712,9 @@ func tooManyFailedChallenges(
 			if decision, foundInPerSiteList := decisionLists.CheckPerSite(config, host, ip); foundInPerSiteList && decision == Allow {
 				log.Printf("!! IP %s has failed too many challenges on host %s but in allowlisted, no iptable ban", ip, host)
 				decisionType = NginxBlock
+			} else if config.IsAPIRequest(host, path) {
+				log.Printf("IP %s has failed too many challenges on API traffic of host %s, nginx block instead of iptables ban", ip, host)
+				decisionType = NginxBlock
 			}
 			banner.BanOrChallengeIp(config, ip, decisionType, host)
 		}
@@ -842,6 +867,11 @@ func sendOrValidateShaChallenge(
 			return sendOrValidateShaChallengeResult
 		}
 	}
+	// a subresource can't show the challenge page, and is not counted as a failed challenge
+	if IsSubresource(c.Request) {
+		xhrChallenge(c, config, "sha_inv", sendOrValidateShaChallengeResult.ShaChallengeResult == ShaChallengeFailedBadCookie)
+		return sendOrValidateShaChallengeResult
+	}
 	ReportPassedFailedBannedMessage(config, "ip_failed_challenge", clientIp, requestedHost)
 	if failAction == Block {
 		tooManyFailedChallengesResult := tooManyFailedChallenges(
@@ -867,6 +897,24 @@ func sendOrValidateShaChallenge(
 	}
 	shaInvChallenge(c, config, trigger)
 	return sendOrValidateShaChallengeResult
+}
+
+// whether sendOrValidate*Challenge would let the request through on its cookie
+func hasValidChallengeCookie(config *Config, c *gin.Context, decision Decision, options AltChaOptions) bool {
+	binding := getUserAgentOrIp(c, config)
+	if decision == Challenge {
+		options = AltChaOptions{}
+		if cookie, err := c.Cookie(ChallengeCookieName); err == nil &&
+			ValidateShaInvCookie(config.HmacSecret, cookie, time.Now(), binding, config.ShaInvExpectedZeroBits) == nil {
+			return true
+		}
+	}
+	cookie, err := c.Cookie(AltChaCookieName)
+	if err != nil {
+		return false
+	}
+	ok, err := verifyAltChaPayloadNotBefore(config, cookie, binding, options.NotBefore)
+	return err == nil && ok
 }
 
 type PasswordChallengeResult uint
@@ -1046,6 +1094,12 @@ const (
 	ExpiringSubnetAltChaClickChallenge
 	SiteWideAltChaClickChallenge
 	SiteWideAltChaClickChallengeException
+	CORSPreflightException // a CORS preflight skipped a sha-inv or AltCha challenge and was granted
+	APIDomainChallengeSkipped
+	APIPathChallengeSkipped
+	ExpiringRateLimited
+	APIPathChallengeRateLimitPassed
+	APIPathChallengeRateLimited
 	NoMention
 	NotSet
 )
@@ -1101,6 +1155,12 @@ var DecisionListResultToString = map[DecisionListResult]string{
 	ExpiringSubnetAltChaClickChallenge:    "ExpiringSubnetAltChaClickChallenge",
 	SiteWideAltChaClickChallenge:          "SiteWideAltChaClickChallenge",
 	SiteWideAltChaClickChallengeException: "SiteWideAltChaClickChallengeException",
+	CORSPreflightException:                "CORSPreflightException",
+	APIDomainChallengeSkipped:             "APIDomainChallengeSkipped",
+	APIPathChallengeSkipped:               "APIPathChallengeSkipped",
+	ExpiringRateLimited:                   "ExpiringRateLimited",
+	APIPathChallengeRateLimitPassed:       "APIPathChallengeRateLimitPassed",
+	APIPathChallengeRateLimited:           "APIPathChallengeRateLimited",
 	NoMention:                             "NoMention",
 	NotSet:                                "NotSet",
 }
@@ -1155,6 +1215,7 @@ type DecisionForNginxResult struct {
 	AltChaOptions                 *AltChaOptions // difficulty of the AltCha challenge, nil if none
 	TooManyFailedChallengesResult *RateLimitResult
 	TooMany403Result              *RateLimitResult // nil unless the response was a 403 counted by too_many_403_ban_to_iptables_ban
+	XHRChallenge                  bool             `json:",omitempty"` // challenged XHR answered with the JSON error
 	ClientUserAgent               string
 }
 
@@ -1169,6 +1230,11 @@ func countTooMany403s(
 	banner BannerInterface,
 ) {
 	if !config.TooMany403BanToIptablesBan || c.Writer.Status() != http.StatusForbidden {
+		return
+	}
+	// an API client can't recover from an iptables ban, so its 403s are never escalated
+	if config.IsAPIRequest(decisionForNginxResult.RequestedHost, decisionForNginxResult.RequestedPath) ||
+		IsSubresource(c.Request) || IsPreflight(c.Request) {
 		return
 	}
 	result := tooMany403s(
@@ -1207,6 +1273,7 @@ func decisionForNginx(
 			altchaFailedChallengeStates,
 			banner,
 		)
+		decisionForNginxResult.XHRChallenge = isXHRChallenge(c)
 		countTooMany403s(c, config, &decisionForNginxResult, tooMany403States, staticDecisionLists, banner)
 		if config.Debug {
 			bytes, err := json.MarshalIndent(decisionForNginxResult, "", "  ")
@@ -1263,6 +1330,64 @@ func decisionForNginx2(
 			decisionForNginxResult.DecisionListResult = ProtectedIPException
 		}
 		return true
+	}
+	// A CORS preflight (IsPreflight) skips every sha-inv and AltCha challenge: a browser sends
+	// no cookies on one, so it could never pass, and the cross-origin call after it (which
+	// carries the cookie and is challenged as usual) would never be made. Like skipDenial it
+	// breaks out of its switch and falls through, so a block or Allow checked later still
+	// decides; if nothing does, access is granted as CORSPreflightException. Password pages
+	// are not skipped. no-store: a cache key without the method (such as nginx's
+	// proxy_cache_key "$remote_addr $host $cookie_...") must not replay the grant for a GET.
+	preflight := IsPreflight(c.Request)
+	apiDomain := config.IsAPIDomain(requestedHost)
+	skipChallenge := func() bool {
+		var skipped DecisionListResult
+		switch {
+		case preflight:
+			c.Header("Cache-Control", "no-cache,no-store")
+			skipped = CORSPreflightException
+		case apiDomain:
+			skipped = APIDomainChallengeSkipped
+		default:
+			return false
+		}
+		if decisionForNginxResult.DecisionListResult == NotSet {
+			decisionForNginxResult.DecisionListResult = skipped
+		}
+		return true
+	}
+	// On an api_paths path a challenge that names the client, and that it has no cookie for, is
+	// only owed: later checks still run, and the end of this function puts it on a request budget.
+	apiPath := config.IsAPIPath(requestedHost, requestedPath)
+	apiPathChallengeOwed := false
+	deferAPIPathChallenge := func(decision Decision, options AltChaOptions) bool {
+		if !apiPath {
+			return false
+		}
+		// a cookie that passes a later, weaker challenge must not pay for one already owed
+		if !apiPathChallengeOwed && hasValidChallengeCookie(config, c, decision, options) {
+			return false
+		}
+		apiPathChallengeOwed = true
+		return true
+	}
+	// A host-wide challenge names no client, so on an api_paths path its budget would be shared by
+	// every app user behind one carrier NAT address: it is skipped there.
+	skipHostWideChallenge := func() bool {
+		if skipChallenge() {
+			return true
+		}
+		if !apiPath {
+			return false
+		}
+		if decisionForNginxResult.DecisionListResult == NotSet {
+			decisionForNginxResult.DecisionListResult = APIPathChallengeSkipped
+		}
+		return true
+	}
+	// a path exempt from a later challenge still owes an earlier one
+	shaInvPathException := func() bool {
+		return !apiPathChallengeOwed && checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath)
 	}
 
 	// check if user has a valid password cookie, if so, allow them through
@@ -1341,6 +1466,9 @@ func decisionForNginx2(
 			decisionForNginxResult.DecisionListResult = PerSiteAccessGranted
 			return
 		case Challenge:
+			if skipChallenge() || deferAPIPathChallenge(decision, AltChaOptions{}) {
+				break
+			}
 			// log.Println("challenge from per-site lists")
 			sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
 				config,
@@ -1356,6 +1484,9 @@ func decisionForNginx2(
 			decisionForNginxResult.TooManyFailedChallengesResult = &sendOrValidateShaChallengeResult.TooManyFailedChallengesResult
 			return
 		case AltChaChallenge, AltChaClickChallenge:
+			if skipChallenge() || deferAPIPathChallenge(decision, AltChaOptions{}) {
+				break
+			}
 			trigger := altchaResult(decision, PerSiteAltChaChallenge)
 			sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
 				config,
@@ -1393,6 +1524,9 @@ func decisionForNginx2(
 			decisionForNginxResult.DecisionListResult = PerSiteUAAccessGranted
 			return
 		case Challenge:
+			if skipChallenge() || deferAPIPathChallenge(uaDecision, AltChaOptions{}) {
+				break
+			}
 			sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
 				config,
 				c,
@@ -1407,6 +1541,9 @@ func decisionForNginx2(
 			decisionForNginxResult.TooManyFailedChallengesResult = &sendOrValidateShaChallengeResult.TooManyFailedChallengesResult
 			return
 		case AltChaChallenge, AltChaClickChallenge:
+			if skipChallenge() || deferAPIPathChallenge(uaDecision, AltChaOptions{}) {
+				break
+			}
 			trigger := altchaResult(uaDecision, PerSiteUAAltChaChallenge)
 			sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
 				config,
@@ -1458,6 +1595,9 @@ func decisionForNginx2(
 			decisionForNginxResult.DecisionListResult = GlobalAccessGranted
 			return
 		case Challenge:
+			if skipChallenge() || deferAPIPathChallenge(decision, AltChaOptions{}) {
+				break
+			}
 			// log.Println("challenge from global lists")
 			sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
 				config,
@@ -1473,6 +1613,9 @@ func decisionForNginx2(
 			decisionForNginxResult.TooManyFailedChallengesResult = &sendOrValidateShaChallengeResult.TooManyFailedChallengesResult
 			return
 		case AltChaChallenge, AltChaClickChallenge:
+			if skipChallenge() || deferAPIPathChallenge(decision, AltChaOptions{}) {
+				break
+			}
 			trigger := altchaResult(decision, GlobalAltChaChallenge)
 			sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
 				config,
@@ -1510,6 +1653,9 @@ func decisionForNginx2(
 			decisionForNginxResult.DecisionListResult = GlobalUAAccessGranted
 			return
 		case Challenge:
+			if skipChallenge() || deferAPIPathChallenge(uaDecisionGlobal, AltChaOptions{}) {
+				break
+			}
 			sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
 				config,
 				c,
@@ -1524,6 +1670,9 @@ func decisionForNginx2(
 			decisionForNginxResult.TooManyFailedChallengesResult = &sendOrValidateShaChallengeResult.TooManyFailedChallengesResult
 			return
 		case AltChaChallenge, AltChaClickChallenge:
+			if skipChallenge() || deferAPIPathChallenge(uaDecisionGlobal, AltChaOptions{}) {
+				break
+			}
 			trigger := altchaResult(uaDecisionGlobal, GlobalUAAltChaChallenge)
 			sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
 				config,
@@ -1555,6 +1704,25 @@ func decisionForNginx2(
 	// Check if domain disabled baskerville
 	_, disabled := config.SitesToDisableBaskerville[requestedHost]
 
+	rateLimitCounted := false
+	if limit, ok := dynamicDecisionLists.CheckRateLimit(clientIp, requestedHost); ok {
+		if disabled {
+			log.Printf("DIS-BASK: domain %s disabled baskerville, skip rate limit for %s", requestedHost, clientIp)
+		} else if !skipDenial("rate_limit", TooManyRequests) {
+			allowed, windowEnds := dynamicDecisionLists.CountRequest(clientIp, requestedHost,
+				config.ClampRequestsPerMinute(limit.requestsPerMinute), time.Now())
+			if !allowed {
+				if limit.expires.Before(windowEnds) {
+					windowEnds = limit.expires
+				}
+				tooManyRequests(c, config, DecisionListResultToString[ExpiringRateLimited], windowEnds)
+				decisionForNginxResult.DecisionListResult = ExpiringRateLimited
+				return
+			}
+			rateLimitCounted = true
+		}
+	}
+
 	// The expiring decision list is applied narrowest-scope first: session id, then user
 	// agent, then a challenge_all-triggered host-wide challenge, then ip (a kafka decision for
 	// the ip on this host, the ip's own decision, or a subnet covering it).
@@ -1570,14 +1738,19 @@ func decisionForNginx2(
 				decisionForNginxResult.DecisionListResult = ExpiringAccessGranted
 				return
 			case Challenge:
+				if skipChallenge() {
+					break
+				}
 				// apply exception to both challenge from baskerville and regex banner
-				if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+				if shaInvPathException() {
 					accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 					decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 					return
 				}
 				if sessionExpiringDecision.fromBaskerville && disabled {
 					log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring challenge for %s", requestedHost, clientIp)
+				} else if deferAPIPathChallenge(sessionExpiringDecision.Decision, sessionExpiringDecision.altcha) {
+					// owed: the later checks decide
 				} else {
 					// log.Println("challenge from expiring lists")
 					sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
@@ -1595,13 +1768,18 @@ func decisionForNginx2(
 					return
 				}
 			case AltChaChallenge, AltChaClickChallenge:
-				if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+				if skipChallenge() {
+					break
+				}
+				if shaInvPathException() {
 					accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 					decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 					return
 				}
 				if sessionExpiringDecision.fromBaskerville && disabled {
 					log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring altcha challenge for %s", requestedHost, clientIp)
+				} else if deferAPIPathChallenge(sessionExpiringDecision.Decision, sessionExpiringDecision.altcha) {
+					// owed: the later checks decide
 				} else {
 					trigger := altchaResult(sessionExpiringDecision.Decision, ExpiringAltChaChallenge)
 					sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
@@ -1651,13 +1829,18 @@ func decisionForNginx2(
 	} else {
 		switch uaExpiringDecision.Decision {
 		case Challenge:
-			if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+			if skipChallenge() {
+				break
+			}
+			if shaInvPathException() {
 				accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 				decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 				return
 			}
 			if uaExpiringDecision.fromBaskerville && disabled {
 				log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring ua challenge for %s", requestedHost, clientIp)
+			} else if deferAPIPathChallenge(uaExpiringDecision.Decision, uaExpiringDecision.altcha) {
+				// owed: the later checks decide
 			} else {
 				sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
 					config,
@@ -1674,13 +1857,18 @@ func decisionForNginx2(
 				return
 			}
 		case AltChaChallenge, AltChaClickChallenge:
-			if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+			if skipChallenge() {
+				break
+			}
+			if shaInvPathException() {
 				accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 				decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 				return
 			}
 			if uaExpiringDecision.fromBaskerville && disabled {
 				log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring ua altcha challenge for %s", requestedHost, clientIp)
+			} else if deferAPIPathChallenge(uaExpiringDecision.Decision, uaExpiringDecision.altcha) {
+				// owed: the later checks decide
 			} else {
 				trigger := altchaResult(uaExpiringDecision.Decision, ExpiringUAAltChaChallenge)
 				sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
@@ -1721,8 +1909,10 @@ func decisionForNginx2(
 	hostExpiringDecision, hostOk := dynamicDecisionLists.CheckByHost(requestedHost)
 	if !hostOk {
 		// log.Println("no mention in expiring sitewide list")
+	} else if (hostExpiringDecision.Decision == Challenge || hostExpiringDecision.Decision.IsAltCha()) && skipHostWideChallenge() {
+		// falls through to the ip check
 	} else if hostExpiringDecision.Decision == Challenge {
-		if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+		if shaInvPathException() {
 			accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 			decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 			return
@@ -1745,7 +1935,7 @@ func decisionForNginx2(
 			return
 		}
 	} else if hostExpiringDecision.Decision.IsAltCha() {
-		if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+		if shaInvPathException() {
 			accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 			decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 			return
@@ -1794,6 +1984,7 @@ func decisionForNginx2(
 		log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring host ip decision for %s", requestedHost, clientIp)
 		hostIpOk = false
 	}
+	regexExpiringDecision, regexOk := dynamicDecisionLists.CheckRegexByHostIp(clientIp, requestedHost)
 	if protectedIp {
 		// Blocks never apply to a protected ip, so they are dropped before the ip and subnet
 		// decisions are ranked: a block (the ip's own, stored before it was protected, or one
@@ -1806,10 +1997,18 @@ func decisionForNginx2(
 			skipDenial("expiring_host_ip_list", hostIpExpiringDecision.Decision)
 			hostIpOk = false
 		}
+		if regexOk && regexExpiringDecision.Decision.IsDenial() {
+			skipDenial("expiring_host_ip_list", regexExpiringDecision.Decision)
+			regexOk = false
+		}
 		if subnetOk && subnetExpiringDecision.Decision.IsDenial() {
 			skipDenial("expiring_subnet_list", subnetExpiringDecision.Decision)
 			subnetExpiringDecision, subnetOk = dynamicDecisionLists.CheckBySubnetNonDenial(clientIp)
 		}
+	}
+	// merged only now, so a denial dropped above can't have hidden the other's challenge
+	if regexOk && (!hostIpOk || regexExpiringDecision.Decision > hostIpExpiringDecision.Decision) {
+		hostIpExpiringDecision, hostIpOk = regexExpiringDecision, true
 	}
 	if hostIpOk && (!ipOk || hostIpExpiringDecision.Decision >= ipExpiringDecision.Decision) {
 		ipExpiringDecision, ipOk = hostIpExpiringDecision, true
@@ -1828,14 +2027,19 @@ func decisionForNginx2(
 			decisionForNginxResult.DecisionListResult = ExpiringAccessGranted
 			return
 		case Challenge:
+			if skipChallenge() {
+				break
+			}
 			// apply exception to both challenge from baskerville and regex banner
-			if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+			if shaInvPathException() {
 				accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 				decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 				return
 			}
 			if ipExpiringDecision.fromBaskerville && disabled {
 				log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring challenge for %s", requestedHost, clientIp)
+			} else if deferAPIPathChallenge(ipExpiringDecision.Decision, ipExpiringDecision.altcha) {
+				// owed: the later checks decide
 			} else {
 				// log.Println("challenge from expiring lists")
 				sendOrValidateShaChallengeResult := sendOrValidateShaChallenge(
@@ -1853,13 +2057,18 @@ func decisionForNginx2(
 				return
 			}
 		case AltChaChallenge, AltChaClickChallenge:
-			if checkPerSiteShaInvPathExceptions(config, requestedHost, requestedPath) {
+			if skipChallenge() {
+				break
+			}
+			if shaInvPathException() {
 				accessGranted(c, config, DecisionListResultToString[PerSiteShaInvPathException], -1.0, "", IntegrityCheckPayloadWrapper{})
 				decisionForNginxResult.DecisionListResult = PerSiteShaInvPathException
 				return
 			}
 			if ipExpiringDecision.fromBaskerville && disabled {
 				log.Printf("DIS-BASK: domain %s disabled baskerville, skip expiring altcha challenge for %s", requestedHost, clientIp)
+			} else if deferAPIPathChallenge(ipExpiringDecision.Decision, ipExpiringDecision.altcha) {
+				// owed: the later checks decide
 			} else {
 				trigger := altchaResult(ipExpiringDecision.Decision, expiringAltChaChallengeResult)
 				sendOrValidateAltChaChallengeResult := sendOrValidateAltChaChallenge(
@@ -1908,7 +2117,7 @@ func decisionForNginx2(
 
 	// sitewide_altcha_list: sitewide_sha_inv_list for the AltCha challenge, checked first so a
 	// site listed in both gets AltCha. Same fail actions and path exceptions.
-	if sitewideAltCha, ok := staticDecisionLists.CheckSitewideAltCha(requestedHost); ok {
+	if sitewideAltCha, ok := staticDecisionLists.CheckSitewideAltCha(requestedHost); ok && !skipHostWideChallenge() {
 		if passwordProtectedPaths.IsException(requestedHost, requestedPath) {
 			exception := altchaResult(sitewideAltCha.Decision(), SiteWideAltChaChallengeException)
 			decisionForNginxResult.DecisionListResult = exception
@@ -1940,6 +2149,8 @@ func decisionForNginx2(
 	failAction, ok := staticDecisionLists.CheckSitewideShaInv(requestedHost)
 	if !ok {
 		// log.Println("no mention in sitewide list")
+	} else if skipHostWideChallenge() {
+		// granted below, unless a challenge naming the client is owed
 	} else {
 		// log.Println("challenge from sitewide list")
 		// Reuse the exception from password prot for site-wide sha inv exceptions path
@@ -1962,6 +2173,24 @@ func decisionForNginx2(
 		}
 
 		return
+	}
+
+	if apiPathChallengeOwed {
+		switch {
+		case protectedIp:
+			decisionForNginxResult.DecisionListResult = ProtectedIPException
+		case rateLimitCounted:
+			decisionForNginxResult.DecisionListResult = APIPathChallengeRateLimitPassed
+		default:
+			allowed, windowEnds := dynamicDecisionLists.CountRequest(apiPathBudgetKey(clientIp), requestedHost,
+				config.RateLimitMinRequestsPerMinute, time.Now())
+			if !allowed {
+				tooManyRequests(c, config, DecisionListResultToString[APIPathChallengeRateLimited], windowEnds)
+				decisionForNginxResult.DecisionListResult = APIPathChallengeRateLimited
+				return
+			}
+			decisionForNginxResult.DecisionListResult = APIPathChallengeRateLimitPassed
+		}
 	}
 
 	// log.Println("no mention in any lists, access granted")

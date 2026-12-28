@@ -5,6 +5,30 @@ based on the requested host, the client IP, and the client User-Agent. In pseudo
 decision-making works like this:
 
 ```python
+api_domain = api_domains[requested_host]                       # true entries only
+api_path = canonical(requested_path) is at or under api_paths[requested_host]
+                                                               # "/" covers every path
+api_request = api_domain or api_path
+challenge_owed = False
+
+# In every branch below that would call send_or_validate_challenge() or
+# send_or_validate_altcha_challenge() (not the password page), a challenge is either host-wide
+# (Kafka challenge_all / altcha_challenge_all, sitewide_altcha_list, sitewide_sha_inv_list) or
+# names the client (the static IP and User-Agent lists, and the expiring session, User-Agent,
+# IP, IP+host and subnet decisions).
+#   if preflight, or api_domain, or (api_path and the challenge is host-wide):
+#       skip it and go on to the next check
+#   else if api_path and the request has no valid cookie for that challenge:
+#       challenge_owed = True, skip it and go on to the next check
+# The first skip comes before per_site_sha_inv_path_exceptions, the
+# sites_to_disable_baskerville check and the sitewide path exceptions, so no exception grants
+# early and a later block still applies.
+# The second, for a challenge that names the client, comes after the exceptions and the
+# baskerville skip of the expiring lists, so those grant or skip as for any other client,
+# except that once challenge_owed is set a path exception no longer grants, and a cookie for a
+# later challenge no longer passes: the request stays on the budget. A sha-inv challenge accepts
+# a valid sha-inv or AltCha cookie, an AltCha challenge only a valid AltCha cookie.
+
 if has_valid_password_cookie():
     return access_granted()
 
@@ -48,6 +72,14 @@ if decision == Allow and sites_to_rate_limit_global_allowlist[requested_host]:
 decision = global_user_agent_decision_lists[client_user_agent]
 # [...] same as above
 
+# Kafka rate_limit_ip, for this IP on this host
+limit = rate_limits[client_ip, requested_host]
+if limit and not sites_to_disable_baskerville[requested_host] and not protected(client_ip):
+    n = clamp(limit.requests_per_minute, rate_limit_min_requests_per_minute, rate_limit_max_requests_per_minute)
+    if not window[client_ip, requested_host].count_request(limit=n):
+        return too_many_requests()  # ExpiringRateLimited
+    # under the limit nothing is granted and nothing is skipped
+
 # The expiring decision lists are checked narrowest scope first: session id,
 # then User-Agent, then host, then IP (its Kafka entry for this host, its own entry, or a
 # subnet covering it). Note that a
@@ -78,7 +110,7 @@ if decision == Challenge:
 if decision in [NginxBlock, IptablesBlock]:
     # [...] same as above, falling through to the host check below
 
-decision = expiring_host_decision_lists[requested_host]
+decision = expiring_host_decision_lists[requested_host]  # challenge_all: host-wide
 if decision == Challenge:
     # [...] same as above, falling through to the IP check below
 
@@ -107,7 +139,8 @@ if decision in [NginxBlock, IptablesBlock]:
     else:
         return access_denied()
 
-# sitewide_altcha_list is checked first, so a site listed in both gets the AltCha challenge
+# sitewide_altcha_list is checked first, so a site listed in both gets the AltCha challenge.
+# Both sitewide lists are host-wide: preflights, API domains and API paths skip them
 if sitewide_altcha_list[requested_host]:
     # block, no_block, block_click or no_block_click: fail_action Block or Allow, and _click
     # makes it an AltChaClickChallenge (one-click checkbox) instead of an AltChaChallenge
@@ -125,6 +158,17 @@ if sitewide_sha_inv_list[requested_host]:
         return send_or_validate_challenge(fail_action)
 
 # if nothing matched above
+if challenge_owed:
+    if protected(client_ip):
+        return access_granted()  # ProtectedIPException, not counted
+    if rate_limit_ip counted this request above:
+        return access_granted()  # APIPathChallengeRateLimitPassed
+    key = client_ip if IPv4 else the /64 of client_ip
+    if window[key, requested_host].count_request(limit=rate_limit_min_requests_per_minute):
+        return access_granted()  # APIPathChallengeRateLimitPassed
+    return too_many_requests()   # APIPathChallengeRateLimited
+# if a challenge was skipped: CORSPreflightException, APIDomainChallengeSkipped or
+# APIPathChallengeSkipped
 return access_granted()
 ```
 
@@ -160,8 +204,11 @@ response.
 
 `too_many_requests()` is answered by banjax itself, like a challenge page: a 429 with a plain HTML page
 (no JavaScript to solve, `too_many_requests_html` to override it) and a `Retry-After` header set to the
-time left on the decision. TooManyRequests only comes from the regex rate limits; the static decision
-lists reject it.
+time left on the decision. A TooManyRequests decision only comes from the regex rate limits; the static
+decision lists reject it. 429s also come from `rate_limit_ip` and the `api_paths` budget (below). On a
+request to an API domain or API path every one of these 429s is JSON instead of the page:
+`{"error": "too_many_requests", "message": "...", "retry_after": N}`, with `Retry-After: N`,
+`Cache-Control: no-cache,no-store` and CORS headers for an `Origin` whose host is the requested host.
 
 `send_or_validate_altcha_challenge()` is `send_or_validate_challenge()` with an ALTCHA v2 proof-of-work page
 (cookie `deflect_altcha`, `altcha_max_number` / `altcha_cost` difficulty, `altcha_challenge_html` to override
@@ -225,7 +272,7 @@ It's probably a good idea to add per-block logging and caching behavior to the a
 ### Kafka commands and the expiring decision lists
 
 Baskerville (or `supporting-containers/kafka-cmd-tester` during development) sends JSON command
-messages on `kafka_command_topic`. Each command writes into one of the five expiring decision lists
+messages on `kafka_command_topic`. Each command writes into one of the expiring lists
 checked above (the IP commands use the IP+host list, which is checked together with the IP list):
 
 | Command | Keyed on | Decision | List |
@@ -244,6 +291,7 @@ checked above (the IP commands use the IP+host list, which is checked together w
 | `altcha_challenge_session` | `session_id` | AltChaChallenge | session id |
 | `altcha_challenge_ua` | `ua` + `host` | AltChaChallenge | User-Agent |
 | `altcha_challenge_all` | `host` | AltChaChallenge | host |
+| `rate_limit_ip` | `value` (IP) + `host` + `requests_per_minute` | rate limit (429 over it) | rate limit |
 | `clear_rules` | any of `host`, `value`, `session_id`, `ua` | — | removes entries |
 
 The `altcha_challenge_*` commands take an optional integer `altcha_max_number`: the difficulty of the
@@ -301,6 +349,18 @@ towards the iptables ban, which applies to every host, as they do for per-site b
 
 `challenge_ua` / `block_ua` without a `host` are dropped.
 
+`rate_limit_ip` limits one IP on one host. `host` and `value` are validated as for `challenge_ip`, and
+a command without `requests_per_minute` is dropped. It works on any host, API or not. The value is stored
+as sent and clamped to `rate_limit_min_requests_per_minute` .. `rate_limit_max_requests_per_minute`
+(30 and 600 when unset or not positive; a min above the max fails the config load) on every request, so
+a reload applies to stored limits. The latest command replaces the rate and the expiry, higher or lower,
+and keeps the current window's count. Its lifetime is the command's `ttl`, else
+`expiring_decision_ttl_seconds`. Protected IPs are not stored or limited, allowlisted IPs never reach the
+check, and `sites_to_disable_baskerville` applies as to other commands.
+
+`challenge_*` and `altcha_challenge_*` commands whose `host` is in `api_domains` are dropped on arrival,
+including the subnet ones, which would otherwise apply on every host. `block_*` commands still apply.
+
 Each command's lifetime comes from the config (`expiring_decision_ttl_seconds` for challenges,
 `block_ip_ttl_seconds` / `block_session_ttl_seconds`, optionally overridden per site by
 `sites_to_block_ip_ttl_seconds` / `sites_to_block_session_ttl_seconds` for blocks; `block_subnet`
@@ -317,7 +377,9 @@ The lengths of the expiring lists are reported in the metrics log as `LenExpirin
 `LenExpiringBlocks` (IP, IP+host from the Kafka IP commands, and session id), `LenExpiringSitewideChallenges` / `LenExpiringSitewideBlocks`
 (host), `LenExpiringUAChallenges` / `LenExpiringUABlocks` (User-Agent), and
 `LenExpiringSubnetChallenges` / `LenExpiringSubnetBlocks` (subnet). `LenExpiringTooManyRequests`
-(IP and IP+host).
+(IP and IP+host). `LenExpiringRateLimits` / `LenRateLimitWindows` count stored `rate_limit_ip` limits and
+open windows. `XHRChallenges` / `XHRChallengesBadCookie` count challenged subresource
+requests answered with the 429 JSON error since banjax started (see below).
 
 ### Challenge-response authentication (SHA-inverse and password-protected paths)
 
@@ -335,6 +397,77 @@ else:
     return 401, challenge page + new cookie
 ```
 
+A CORS preflight skips every sha-inv and AltCha challenge in the decision order above (every
+`send_or_validate_challenge()` and `send_or_validate_altcha_challenge()`, not the password page):
+
+```python
+preflight = method == "OPTIONS" and "Access-Control-Request-Method" in headers and headers["Origin"].strip()
+# at each challenge in the order above:
+if preflight:
+    pass  # skip the challenge, fall through to the next check, like a protected IP skips a block
+# at the end, if nothing later decided:
+return access_granted()  # X-Banjax-Decision: CORSPreflightException, Cache-Control: no-cache,no-store
+```
+
+A browser sends no cookies on a preflight, so it could never pass a challenge, and the cross-origin
+call it is for would never be made, even for a visitor who solved the challenge. The origin answers
+the preflight with its own CORS policy; the call that follows carries the challenge cookie and is
+challenged as usual. A preflight is not a failed challenge: it is not reported as
+`ip_failed_challenge` and does not count toward either failure threshold. Because a skipped
+challenge falls through, a block or Allow checked later still decides (for example an expiring IP
+block behind a `challenge_all` for the host). Password pages, TooManyRequests and the regex rate
+limits (which see the OPTIONS line in the nginx log) still apply. The answer is marked
+`no-cache,no-store` so a cache whose key leaves out the method cannot replay the grant for a GET.
+
+A browser subresource request (one the browser will not render as a page) that fails a sha-inv or
+AltCha challenge gets a 429 JSON error in place of the HTML challenge page, and is not counted as a
+failed challenge:
+
+```python
+# in send_or_validate_challenge() and send_or_validate_altcha_challenge(), after the cookie checks fail:
+if is_subresource(request):
+    # no challenge cookie set, not reported as ip_failed_challenge, not counted toward
+    # too_many_failed_challenges_* or too_many_403_ban_*
+    metrics.XHRChallenges += 1
+    if challenge_cookie_present_but_invalid:
+        metrics.XHRChallengesBadCookie += 1
+    return 429, {"error": "challenge_required", "challenge": "sha_inv" | "altcha" | "altcha_click", "message": ...}
+    # X-Banjax-Decision: APIChallengeTooManyRequests (the HTML page is also a 429, and carries
+    # the trigger); no Retry-After; Cache-Control: no-cache,no-store;
+    # CORS headers only for an Origin whose host is the requested host
+report_failed_challenge(); count_toward_ban()
+return 429, challenge page + new cookie
+
+def is_subresource(request):
+    mode, dest, site = Sec-Fetch-Mode, Sec-Fetch-Dest, Sec-Fetch-Site  # trimmed, lowercased
+    if not mode:
+        # older browsers, or plain http to a non-localhost host
+        if (dest and dest != "empty") or site or "Sec-Fetch-User" in headers:
+            return False  # partial set: no browser sends it (a lone Dest "empty" is tolerated)
+        return X-Requested-With == "xmlhttprequest"
+    if "Sec-Fetch-User" in headers or site in ("", "none"):
+        return False  # sent only on navigations
+    if mode not in ("cors", "no-cors", "same-origin", "websocket"):
+        return False  # navigate, or unknown
+    if dest not in SUBRESOURCE_DESTS:  # empty, image, script, style, font, audio, video, track,
+        return False                   # manifest, json, worker, sharedworker, serviceworker,
+                                       # audioworklet, paintworklet, report, xslt, websocket
+    if mode == "websocket":
+        return dest in ("websocket", "empty")  # Chromium sends websocket, Firefox empty
+    return dest != "websocket"
+```
+
+Exempting a request from the ban on headers a client can forge is accepted on purpose: a page can
+not show an HTML challenge to a background call, and counting it would ban a polling single-page
+app that is merely waiting for its user to reload. The check is strict so a client has to forge a
+whole consistent header set, and anything else (curl, an inconsistent set, an unknown destination)
+keeps the HTML challenge and the ban. `XHRChallenges` and `XHRChallengesBadCookie` in the metrics
+log are cumulative since start and show how often the exemption is used; a rising bad-cookie count
+means challenge cookies are being guessed without being counted. Page destinations (document,
+iframe, frame, embed, object) and navigations keep the HTML page. A cross-origin call to a sibling
+host cannot recover from a challenge yet: the challenge cookie is host-scoped, and the 429 carries
+no CORS headers for a sibling origin, so the calling script sees a network error.
+
 If a client fails too many challenges (exceeding `too_many_failed_challenges_threshold`), they are
 blocked at the iptables level (or nginx level if the IP is in a per-site allowlist). This rate-limiting
 applies to both SHA-inverse and password challenges.
@@ -347,6 +480,66 @@ blocks keep their usual place. With
 `too_many_403_ban_to_iptables_ban: true`, any IP that banjax answers with more than
 `too_many_403_ban_threshold` 403s within `too_many_403_ban_interval_seconds` is escalated to an
 iptables ban (never for protected IPs or IPs in the per-site allowlist for the requested host).
+403s for API requests, browser subresources and CORS preflights are not counted.
+
+### API traffic
+
+API clients (native apps, background browser calls) cannot solve a challenge, and an iptables ban
+cuts them off from every site on the edge. What each kind of request gets:
+
+| | `api_domains` host | `api_paths` path | other path, browser subresource | page |
+| --- | --- | --- | --- | --- |
+| host-wide challenge (`challenge_all`, sitewide lists) | ignored, later checks apply | ignored, later checks apply | valid cookie passes; otherwise 429 `challenge_required` | challenge page |
+| challenge naming the client (IP, subnet, session, User-Agent) | ignored, later checks apply | valid cookie passes; otherwise later checks, then the request budget | valid cookie passes; otherwise 429 `challenge_required` | challenge page |
+| block | 403 | 403 | 403 | 403 |
+| those 403s count toward `too_many_403_ban_*` | no | no | no | yes |
+
+A host-wide challenge names no client. Putting every client of an API path on a budget for it would
+make all app users behind one carrier NAT address share that budget, so it does not apply there
+(`X-Banjax-Decision: APIPathChallengeSkipped` when nothing else decides). The trade-off: under
+`challenge_all` or a sitewide challenge, requests to `api_paths` are not slowed down unless something
+names the client, so a flood of those paths has to be handled by regex rules, `rate_limit_ip` or
+blocks. A static or expiring challenge for the client's IP, subnet (which counts as the IP's own),
+session or User-Agent still puts it on the budget.
+
+The request budget is `rate_limit_min_requests_per_minute` per client per host, in fixed 60 second
+windows: exactly N requests pass and the next is refused. IPv4 clients are counted by address, IPv6
+clients by /64. Windows are capped at 200000 per host; when a host's table is full its new clients are refused
+(429), and existing windows, clients with a `rate_limit_ip` limit and other hosts carry on. A
+`rate_limit_ip` window is keyed on the exact address.
+
+Failed challenges (password pages) under an API domain or path give an nginx block in place of the
+iptables ban. The regex rules convert their decisions too, using the request line in the log:
+
+| Rule decision | on an `api_domains` host | on an `api_paths` path | elsewhere |
+| --- | --- | --- | --- |
+| `challenge`, `altcha_challenge`, `altcha_click_challenge` | TooManyRequests | unchanged | unchanged |
+| `iptables_block` | NginxBlock | NginxBlock | unchanged |
+
+Hits on an API domain, and hits of `iptables_block` rules on an API path, are counted per IP+host, apart
+from the IP's other hits, so API calls never bring a page view closer to an iptables ban.
+
+On an API domain the result is stored for the IP on that host only, apart from Kafka's decisions for the
+same IP and host (the more serious one applies), and never reaches iptables. An
+`api_paths` result is stored as for any other rule, for the IP on every host. A globally allowlisted IP
+on a site in `sites_to_rate_limit_global_allowlist` keeps getting TooManyRequests as before.
+
+Limits of this design:
+
+  * a host-wide challenge does not protect `api_paths`: only regex rules, `rate_limit_ip`, blocks
+    and challenges naming the client do,
+  * an iptables ban earned on another site still covers the whole edge, API traffic included,
+  * the browser headers that mark a subresource can be forged: a blocked client that sends them keeps
+    getting 403s, on any site, but `too_many_403_ban_*` no longer escalates it to iptables,
+  * native app calls to paths that are not listed in `api_paths` still get the HTML challenge and can
+    be banned,
+  * a request whose path has an encoded slash (`%2F`) or percent sign (`%25`) has no canonical form, so
+    no `api_paths` entry but `/` matches it: such a call gets the HTML challenge,
+  * failed password attempts are counted per IP across API and page paths, so a last attempt on a page
+    can still end in an iptables ban,
+  * a client can send 2N requests in a short burst across a window edge,
+  * regex rules can still iptables ban browser subresource calls outside `api_paths`, because the log
+    line has no request headers.
 
 ### Regex-based rate-limits
 
@@ -400,4 +593,10 @@ is meant for verified bots, which share their IPs across every site:
     separate IP+site expiring list, so it only applies to that one site and is never an iptables ban,
   * an IP in the site's per-site allow list stays exempt.
 
-`/unban` and Kafka `clear_rules` for an IP also clear its IP+site entries.
+`/unban` and Kafka `clear_rules` for an IP also clear its IP+site entries, its `rate_limit_ip` limits on
+every host and its windows (for IPv6 also the /64 window), including for a client that is only over the
+`api_paths` budget. `/unban` for an IP answers 400 `ip is not banned` only when it finds nothing at
+all: no list entry, rate limit, window or ipset entry. So it also removes a stored IptablesBlock
+whose ipset entry has already expired, and an iptables ban when the only list entry is a rate
+limit. If ipset fails it answers 500 and keeps the entries, so the ban stays on record. `/banned?domain=` lists limits as type `rate_limit`, and `/is_banned`
+reports one when it finds nothing else.

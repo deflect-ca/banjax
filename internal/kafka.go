@@ -54,6 +54,8 @@ type commandMessage struct {
 	// optional for altcha_challenge_* commands: true rejects altcha cookies minted before the
 	// command arrived, so clients that already passed must solve a new challenge
 	AltChaForceNew bool `json:"altcha_force_new"`
+	// required by rate_limit_ip, clamped to the configured caps on each request
+	RequestsPerMinute *int64 `json:"requests_per_minute"`
 }
 
 func getDNetPartition(config *Config) int {
@@ -224,6 +226,14 @@ func handleCommand(
 		return
 	}
 
+	isChallenge := strings.HasPrefix(command.Name, "challenge_") || strings.HasPrefix(command.Name, "altcha_challenge_")
+	if isChallenge && config.IsAPIDomain(command.Host) {
+		if config.Debug {
+			log.Printf("KAFKA: %q is an API domain, skipping %s\n", command.Host, command.Name)
+		}
+		return
+	}
+
 	// altcha_challenge_* commands: altcha_click picks the one-click decision
 	altchaDecision := AltChaChallenge
 	if command.AltChaClick {
@@ -277,6 +287,9 @@ func handleCommand(
 	case "altcha_challenge_ua":
 		handleUACommand(config, command, decisionLists, altchaDecision, config.ExpiringDecisionTtlSeconds)
 		break
+	case "rate_limit_ip":
+		handleRateLimitIPCommand(config, command, decisionLists)
+		break
 	case "clear_rules":
 		handleClearRulesCommand(config, command, decisionLists)
 		break
@@ -319,13 +332,8 @@ func handleHostIPCommand(
 	decision Decision,
 	expireDuration int,
 ) {
-	if command.Host == "" || len(command.Host) > maxHostLength {
-		log.Printf("KAFKA: command host is empty or too long, skip %s for %q\n", command.Name, command.Value)
-		return
-	}
-	ip, ok := CanonicalIp(command.Value)
+	ip, ok := hostIPCommandTarget(command)
 	if !ok {
-		log.Printf("KAFKA: command value is not a valid ip, skip %s for %q\n", command.Name, command.Value)
 		return
 	}
 
@@ -347,6 +355,48 @@ func handleHostIPCommand(
 		decision,
 		true, // from baskerville, provide to http_server to distinguish from regex
 		altchaOptionsFor(command, decision),
+	)
+}
+
+func hostIPCommandTarget(command commandMessage) (ip string, ok bool) {
+	if command.Host == "" || len(command.Host) > maxHostLength {
+		log.Printf("KAFKA: command host is empty or too long, skip %s for %q\n", command.Name, command.Value)
+		return "", false
+	}
+	ip, ok = CanonicalIp(command.Value)
+	if !ok {
+		log.Printf("KAFKA: command value is not a valid ip, skip %s for %q\n", command.Name, command.Value)
+		return "", false
+	}
+	return ip, true
+}
+
+func handleRateLimitIPCommand(config *Config, command commandMessage, decisionLists *DynamicDecisionLists) {
+	ip, ok := hostIPCommandTarget(command)
+	if !ok {
+		return
+	}
+	if command.RequestsPerMinute == nil {
+		log.Printf("KAFKA: command has no requests_per_minute, skip %s for %q\n", command.Name, command.Value)
+		return
+	}
+
+	ttl := config.ExpiringDecisionTtlSeconds
+	if command.TTL > 0 {
+		ttl = command.TTL
+	}
+
+	if config.Debug {
+		log.Printf("KAFKA: handleRateLimitIPCommand %s %s %d %d\n",
+			command.Host, ip, *command.RequestsPerMinute, ttl)
+	}
+
+	decisionLists.UpdateRateLimit(
+		config,
+		ip,
+		command.Host,
+		time.Now().Add(time.Duration(ttl)*time.Second),
+		*command.RequestsPerMinute,
 	)
 }
 

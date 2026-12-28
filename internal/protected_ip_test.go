@@ -529,3 +529,34 @@ func TestProtectedIPMappedPrefixes(t *testing.T) {
 		assert.NotNil(t, err, entry)
 	}
 }
+
+// a regex denial stored before the ip was protected shares its ip+host with kafka's decision
+func TestProtectedIPRegexDenialDoesNotHideKafkaDecision(t *testing.T) {
+	stored := func(t *testing.T, regex Decision) *xhrHarness {
+		h := newXHRHarness(t, apiTestConfig(""))
+		h.decisionLists.UpdateByHostIp(h.config, xhrTestIp, apiPageHost, time.Now().Add(time.Hour), regex, false, AltChaOptions{})
+		withProtectedIPs(t, h.config, xhrTestIp)
+		return h
+	}
+
+	t.Run("a kafka challenge is still served, and never becomes a block", func(t *testing.T) {
+		h := stored(t, NginxBlock)
+		h.decisionLists.UpdateByHostIp(h.config, xhrTestIp, apiPageHost, time.Now().Add(time.Hour), Challenge, true, AltChaOptions{})
+		for i := 0; i < 8; i++ {
+			recorder, _, result := h.servePath(apiPageHost, "/page", curlHeaders)
+			assertHTMLChallenge(t, recorder)
+			assert.Equal(t, ExpiringChallenge, result.DecisionListResult)
+		}
+		assert.Equal(t, "", h.banner.bannedIp)
+	})
+
+	t.Run("a kafka block and a regex limit are both dropped", func(t *testing.T) {
+		h := newXHRHarness(t, apiTestConfig(""))
+		h.decisionLists.UpdateByHostIp(h.config, xhrTestIp, apiPageHost, time.Now().Add(time.Hour), TooManyRequests, false, AltChaOptions{})
+		h.decisionLists.UpdateByHostIp(h.config, xhrTestIp, apiPageHost, time.Now().Add(time.Hour), NginxBlock, true, AltChaOptions{})
+		withProtectedIPs(t, h.config, xhrTestIp)
+		recorder, _, result := h.servePath(apiPageHost, "/page", curlHeaders)
+		assert.Equal(t, 200, recorder.Code)
+		assert.Equal(t, ProtectedIPException, result.DecisionListResult)
+	})
+}

@@ -560,6 +560,8 @@ func NewDynamicDecisionLists() *DynamicDecisionLists {
 		expiringDecisionListsSubnet:    make(subnetToExpiringDecision),
 		expiringDecisionListsIpHost:    make(ipHostToExpiringDecision),
 		expiringDecisionListsHostIp:    make(ipHostToExpiringDecision),
+		rateLimits:                     make(ipHostToRateLimit),
+		rateLimitWindows:               make(hostToRateLimitWindows),
 	}
 
 	lists := &DynamicDecisionLists{
@@ -971,7 +973,7 @@ func (h *DynamicDecisionLists) UpdateByIpHost(
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	key := ipHostKey{ip, host}
+	key := ipHostKey{ip: ip, host: host}
 	existingExpiringDecision, ok := h.value.expiringDecisionListsIpHost[key]
 	if ok {
 		if newDecision <= existingExpiringDecision.Decision {
@@ -1000,7 +1002,7 @@ func (h *DynamicDecisionLists) CheckByIpHost(ip string, host string) (ExpiringDe
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	key := ipHostKey{ip, host}
+	key := ipHostKey{ip: ip, host: host}
 	expiringDecision, ok := h.value.expiringDecisionListsIpHost[key]
 	if ok {
 		if time.Now().Sub(expiringDecision.Expires) > 0 {
@@ -1033,7 +1035,7 @@ func (h *DynamicDecisionLists) UpdateByHostIp(
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	key := ipHostKey{ip, host}
+	key := ipHostKey{ip: ip, host: host, fromRegex: !fromBaskerville}
 	existingExpiringDecision, ok := h.value.expiringDecisionListsHostIp[key]
 	if ok && time.Now().Before(existingExpiringDecision.Expires) {
 		if !existingExpiringDecision.supersededBy(newDecision, altcha) {
@@ -1060,10 +1062,17 @@ func (h *DynamicDecisionLists) UpdateByHostIp(
 
 // CheckByHostIp returns the unexpired kafka decision for ip on host (see UpdateByHostIp).
 func (h *DynamicDecisionLists) CheckByHostIp(ip string, host string) (ExpiringDecision, bool) {
+	return h.checkByHostIp(ipHostKey{ip: ip, host: host})
+}
+
+func (h *DynamicDecisionLists) CheckRegexByHostIp(ip string, host string) (ExpiringDecision, bool) {
+	return h.checkByHostIp(ipHostKey{ip: ip, host: host, fromRegex: true})
+}
+
+func (h *DynamicDecisionLists) checkByHostIp(key ipHostKey) (ExpiringDecision, bool) {
 	h.mutex.Lock()
 	defer h.mutex.Unlock()
 
-	key := ipHostKey{ip, host}
 	expiringDecision, ok := h.value.expiringDecisionListsHostIp[key]
 	if ok {
 		if time.Now().Sub(expiringDecision.Expires) > 0 {
@@ -1167,6 +1176,11 @@ func (h *DynamicDecisionLists) CheckByDomain(domain string) []BannedEntry {
 			add("ua", "", key.ua, expiringDecision)
 		}
 	}
+	for key, limit := range h.value.rateLimits {
+		if key.host == domain {
+			add("rate_limit", key.ip, "", ExpiringDecision{Decision: TooManyRequests, Expires: limit.expires, fromBaskerville: true})
+		}
+	}
 	return bannedEntries
 }
 
@@ -1185,6 +1199,7 @@ func (h *DynamicDecisionLists) RemoveByIp(ip string) {
 			delete(h.value.expiringDecisionListsHostIp, key)
 		}
 	}
+	h.removeRateLimitsByIp(ip)
 	// log.Printf("deleted IP %v from expiring lists", ip)
 }
 
@@ -1237,6 +1252,8 @@ func (h *DynamicDecisionLists) Clear() {
 	clear(h.value.expiringDecisionListsSubnet)
 	clear(h.value.expiringDecisionListsIpHost)
 	clear(h.value.expiringDecisionListsHostIp)
+	clear(h.value.rateLimits)
+	clear(h.value.rateLimitWindows)
 }
 
 func (h *DynamicDecisionLists) Metrics() (lenExpiringChallenges int, lenExpiringBlocks int, lenExpiringSitewideChallenges int, lenExpiringSitewideBlocks int, lenExpiringUAChallenges int, lenExpiringUABlocks int, lenExpiringSubnetChallenges int, lenExpiringSubnetBlocks int) {
@@ -1342,6 +1359,8 @@ func (h *DynamicDecisionLists) removeExpired() {
 			delete(h.value.expiringDecisionListsHostIp, key)
 		}
 	}
+
+	h.removeExpiredRateLimits(time.Now())
 }
 
 // Number of TooManyRequests decisions, whether keyed on the ip alone or on ip+host.
@@ -1356,6 +1375,12 @@ func (h *DynamicDecisionLists) MetricsTooManyRequests() (lenExpiringTooManyReque
 	}
 
 	for _, expiringDecision := range h.value.expiringDecisionListsIpHost {
+		if expiringDecision.Decision == TooManyRequests {
+			lenExpiringTooManyRequests += 1
+		}
+	}
+
+	for _, expiringDecision := range h.value.expiringDecisionListsHostIp {
 		if expiringDecision.Decision == TooManyRequests {
 			lenExpiringTooManyRequests += 1
 		}
@@ -1446,6 +1471,8 @@ func (m hostToExpiringDecision) String() string {
 type ipHostKey struct {
 	ip   string
 	host string
+	// apart, or a short regex block would keep out a longer kafka one
+	fromRegex bool
 }
 
 type ipHostToExpiringDecision map[ipHostKey]ExpiringDecision
@@ -1516,7 +1543,9 @@ type dynamicDecisionLists struct {
 	expiringDecisionListsUA        uaToExpiringDecision
 	expiringDecisionListsSubnet    subnetToExpiringDecision
 	expiringDecisionListsIpHost    ipHostToExpiringDecision // allowlist rate limits (TooManyRequests)
-	expiringDecisionListsHostIp    ipHostToExpiringDecision // kafka challenge_ip, block_ip, altcha_challenge_ip
+	expiringDecisionListsHostIp    ipHostToExpiringDecision // kafka ip commands, and regex rules on API domains
+	rateLimits                     ipHostToRateLimit
+	rateLimitWindows               hostToRateLimitWindows
 }
 
 func FormatDecisionLists(s *StaticDecisionLists, d *DynamicDecisionLists) string {
@@ -1525,7 +1554,7 @@ func FormatDecisionLists(s *StaticDecisionLists, d *DynamicDecisionLists) string
 	d.mutex.Lock()
 	defer d.mutex.Unlock()
 
-	return fmt.Sprintf("per_site:\n%v\n\nglobal:\n%v\n\nexpiring:\n%v\n\nexpiring_sitewide:\n%v\n\nexpiring_ua:\n%v\n\nexpiring_subnet:\n%v\n\nexpiring_ip_host:\n%v\n\nexpiring_host_ip:\n%v",
+	return fmt.Sprintf("per_site:\n%v\n\nglobal:\n%v\n\nexpiring:\n%v\n\nexpiring_sitewide:\n%v\n\nexpiring_ua:\n%v\n\nexpiring_subnet:\n%v\n\nexpiring_ip_host:\n%v\n\nexpiring_host_ip:\n%v\n\nrate_limit:\n%v",
 		sc.perSiteDecisionLists,
 		sc.globalDecisionLists,
 		d.value.expiringDecisionLists,
@@ -1534,5 +1563,6 @@ func FormatDecisionLists(s *StaticDecisionLists, d *DynamicDecisionLists) string
 		d.value.expiringDecisionListsSubnet,
 		d.value.expiringDecisionListsIpHost,
 		d.value.expiringDecisionListsHostIp,
+		d.value.rateLimits,
 	)
 }

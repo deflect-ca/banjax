@@ -14,6 +14,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -119,6 +120,8 @@ type BannerInterface interface {
 	// nginx block for an ip that failed too many challenges, under two_step_ban_esculation
 	BlockIpForFailedChallenges(config *Config, ip string, domain string)
 	TooManyRequestsIpOnHost(config *Config, ip string, host string)
+	// a regex rule's decision for one ip on one host, never iptables
+	DecideIpOnHost(config *Config, ip string, host string, decision Decision)
 	LogRegexBan(config *Config, logTime time.Time, ip string, ruleName string, logLine string, decision Decision)
 	LogFailedChallengeBan(config *Config, ip string, challengeType string, host string, path string, tooManyFailedChallengesThreshold int,
 		userAgent string, decision Decision, method string)
@@ -392,6 +395,13 @@ func (b Banner) TooManyRequestsIpOnHost(config *Config, ip string, host string) 
 	b.DecisionLists.UpdateByIpHost(config, ip, host, expires, TooManyRequests)
 }
 
+func (b Banner) DecideIpOnHost(config *Config, ip string, host string, decision Decision) {
+	log.Println("DecideIpOnHost", ip, host, decision)
+
+	expires := time.Now().Add(time.Duration(config.ExpiringDecisionTtlSeconds) * time.Second)
+	b.DecisionLists.UpdateByHostIp(config, ip, host, expires, decision, false, AltChaOptions{})
+}
+
 func (b Banner) IPSetAdd(config *Config, ip string) error {
 	return b.IPSetInstance.Add(ip, ipset.Timeout(time.Duration(config.IptablesBanSeconds)*time.Second))
 }
@@ -406,7 +416,11 @@ func (b Banner) IPSetList() (*ipset.Info, error) {
 }
 
 func (b Banner) IPSetDel(ip string) error {
-	return b.IPSetInstance.Del(ip)
+	// the set holds IPv4 only, and ipset answers an IPv6 entry with an error, not "not found"
+	if addr, err := netip.ParseAddr(ip); err == nil && !addr.Unmap().Is4() {
+		return nil
+	}
+	return b.IPSetInstance.Del(ip, ipset.Exist(true)) // an entry that already expired is no error
 }
 
 // UnbanProtectedIPs removes protected ips from the iptables ipset, for ips that were banned

@@ -55,7 +55,7 @@ services:
 
   # One-off tool for sending a simulated banjax kafka command message, to
   # exercise block_ip/challenge_ip/block_session/challenge_session/challenge_all/
-  # block_ua/challenge_ua/altcha_challenge_*/clear_rules without needing baskerville. Run with, e.g.:
+  # block_ua/challenge_ua/altcha_challenge_*/rate_limit_ip/clear_rules without needing baskerville. Run with, e.g.:
   #   docker compose run --rm kafka-cmd-tester -cmd challenge_all -host localhost
   # Built from the repo root context so it can share the main go.mod/go.sum.
   kafka-cmd-tester:
@@ -80,6 +80,19 @@ services:
     image: altcha-bot-tester
     build:
       context: ./supporting-containers/altcha-bot-tester
+      dockerfile: Dockerfile
+    depends_on:
+      - nginx
+
+  # Native-app and background-browser clients against api_domains / api_paths: proves they
+  # are not given a page challenge or an iptables ban. In the "tools" profile; run it with
+  #   docker compose run --rm api-client-tester        (or: scripts/dev tool api-client-tester)
+  api-client-tester:
+    profiles:
+      - tools
+    image: api-client-tester
+    build:
+      context: ./supporting-containers/api-client-tester
       dockerfile: Dockerfile
     depends_on:
       - nginx

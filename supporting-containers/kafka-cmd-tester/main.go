@@ -41,6 +41,8 @@ type commandMessage struct {
 	AltChaMaxNumber *int64 `json:"altcha_max_number,omitempty"`
 	AltChaClick     bool   `json:"altcha_click,omitempty"`
 	AltChaForceNew  bool   `json:"altcha_force_new,omitempty"`
+	// pointer so an explicit 0 is still sent (banjax clamps it up to its minimum)
+	RequestsPerMinute *int64 `json:"requests_per_minute,omitempty"`
 }
 
 // commandSpec describes what a command name needs and how it is validated,
@@ -70,6 +72,7 @@ var commandSpecs = map[string]commandSpec{
 	"altcha_challenge_session": {requireValue: true, requireSessionId: true},
 	"altcha_challenge_all":     {requireHost: true},
 	"altcha_challenge_ua":      {requireHost: true, requireUA: true},
+	"rate_limit_ip":            {requireValue: true, requireHost: true},
 	// clear_rules takes any combination of host/value/session-id/ua (each one
 	// clears independently), so it can't be expressed with requireX above;
 	// see the at-least-one check below instead.
@@ -104,6 +107,7 @@ func main() {
 	altchaClick := flag.Bool("altcha-click", false, "altcha_challenge_* only: serve the one-click checkbox challenge instead of the default one that solves on page load")
 	altchaForceNew := flag.Bool("altcha-force-new", false, "altcha_challenge_* only: reject altcha cookies minted before this command, so clients that already passed must solve a new challenge")
 	altchaMaxNumber := flag.Int64("altcha-max-number", 0, "altcha_challenge_* difficulty, clamped by banjax to 1000..20000 (omitted unless given, banjax then uses altcha_max_number from its config)")
+	requestsPerMinute := flag.Int64("requests-per-minute", 0, "rate_limit_ip only (required): requests per minute, clamped by banjax to its rate_limit_{min,max}_requests_per_minute")
 	source := flag.String("source", "kafka-cmd-tester", "value for the command's source field")
 	printLog := flag.Bool("print-log", true, "set print_log on the command, so banjax logs it even without debug mode")
 
@@ -151,12 +155,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "error: -ua is required for %s\n", *cmdName)
 		os.Exit(2)
 	}
-	altchaMaxNumberSet := false
+	altchaMaxNumberSet, requestsPerMinuteSet := false, false
 	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "altcha-max-number" {
+		switch f.Name {
+		case "altcha-max-number":
 			altchaMaxNumberSet = true
+		case "requests-per-minute":
+			requestsPerMinuteSet = true
 		}
 	})
+	if requestsPerMinuteSet != (*cmdName == "rate_limit_ip") {
+		fmt.Fprintln(os.Stderr, "error: -requests-per-minute is required for rate_limit_ip and only applies to it")
+		os.Exit(2)
+	}
 	if altchaMaxNumberSet && !strings.HasPrefix(*cmdName, "altcha_challenge_") {
 		fmt.Fprintf(os.Stderr, "error: -altcha-max-number only applies to altcha_challenge_* commands, not %s\n", *cmdName)
 		os.Exit(2)
@@ -186,6 +197,9 @@ func main() {
 	}
 	if altchaMaxNumberSet {
 		message.AltChaMaxNumber = altchaMaxNumber
+	}
+	if requestsPerMinuteSet {
+		message.RequestsPerMinute = requestsPerMinute
 	}
 	message.AltChaClick = *altchaClick
 	message.AltChaForceNew = *altchaForceNew

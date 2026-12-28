@@ -1,0 +1,46 @@
+config_version: 2026-12-22_00:00:00
+# api.example.test serves only API clients, mixed.example.test serves pages and an API
+api_domains:
+  api.example.test: true
+api_paths:
+  mixed.example.test:
+    - /api
+rate_limit_min_requests_per_minute: 3
+rate_limit_max_requests_per_minute: 5
+# challenge decision
+sitewide_sha_inv_list:
+  api.example.test: block
+  mixed.example.test: block
+too_many_failed_challenges_interval_seconds: 60
+too_many_failed_challenges_threshold: 3
+# block decision, and a challenge that names the client
+global_decision_lists:
+  challenge:
+    - 198.19.0.0/16
+  nginx_block:
+    - 198.18.0.0/16
+too_many_403_ban_to_iptables_ban: true
+too_many_403_ban_interval_seconds: 60
+too_many_403_ban_threshold: 3
+# iptables_block regex rule
+regexes_with_rates:
+  - decision: iptables_block
+    hits_per_interval: 0
+    interval: 1
+    regex: .*iptables-rule.*
+    rule: "instant ban"
+iptables_ban_seconds: 10
+iptables_unbanner_seconds: 5
+kafka_brokers:
+  - "localhost:9092"
+per_site_decision_lists: {}
+per_site_regexes_with_rates: {}
+server_log_file: /var/log/banjax/banjax-format.log
+banning_log_file: /etc/banjax/ban_ip_list.log
+expiring_decision_ttl_seconds: 10
+password_cookie_ttl_seconds: 14400
+sha_inv_cookie_ttl_seconds: 14400
+sha_inv_expected_zero_bits: 10
+hmac_secret: secret
+gin_log_file: /var/log/banjax/gin.log
+metrics_log_file: /var/log/banjax/metrics.log

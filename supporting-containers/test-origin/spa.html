@@ -1,0 +1,472 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Banjax API traffic tests</title>
+<style>
+  :root { --bg: #ecece2; --panel: #fff; --text: #222; --muted: #666; --border: #d4d4c8; --pass: #1d7a3a; --fail: #b3261e; }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 1100px; padding: 1.5em; background: var(--bg); color: var(--text);
+         font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 1.4em; margin: 0 0 .3em; }
+  h2 { font-size: 1.05em; margin: 0 0 .4em; }
+  section { background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 1em; margin: 1em 0; overflow-x: auto; }
+  button { font: inherit; padding: .3em .8em; cursor: pointer; }
+  button:disabled { cursor: not-allowed; }
+  code, pre { font: 12px/1.4 ui-monospace, Menlo, monospace; }
+  pre { background: #f6f6f0; border: 1px solid var(--border); padding: .6em; white-space: pre-wrap; margin: .3em 0 .8em; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: .4em .5em; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); }
+  .tests td:nth-child(1) { width: 55%; }
+  .tests td:nth-child(3) { width: 5em; }
+  .muted { color: var(--muted); }
+  .pass { color: var(--pass); } .fail { color: var(--fail); }
+  #summary { font-weight: 600; margin-left: .8em; }
+  iframe { display: none; }
+</style>
+</head>
+<body>
+<h1>Banjax API traffic tests</h1>
+<p id="wrong-host" class="fail" hidden></p>
+<p><code id="site-host"></code> is a site under a sitewide challenge, with <code>/spa/api</code> in <code>api_paths</code>.
+  <code id="api-host"></code> is in <code>api_domains</code>. "No cookie" means the page removes your challenge
+  cookies for that request, then puts them back.</p>
+<p><button id="run-all">Run all</button><span id="summary" role="status"></span></p>
+<p class="muted">About a minute and a half: three tests trip a block and wait for it to expire. While the
+  "API path" block lasts, your IP gets a 403 on every site of this dev edge.</p>
+
+<div id="groups"></div>
+
+<section>
+  <h2>Kafka commands (need a reachable Kafka, not part of Run all)</h2>
+  <p><b>rate_limit_ip</b>: send this with the client IP from <code>scripts/dev logs nginx</code>, then check.</p>
+  <pre id="cmd-rate-limit"></pre>
+  <table class="tests"><tbody id="kafka-tests"></tbody></table>
+  <p><b>Challenges for an API domain are dropped</b>: send this, then rerun "Never challenged".</p>
+  <pre id="cmd-api-challenge"></pre>
+  <p><b>The JSON names the challenge type</b>: send this, then rerun "fetch(), no cookie". It shows <code>altcha</code>.</p>
+  <pre id="cmd-altcha"></pre>
+  <p>Undo:</p>
+  <pre id="cmd-clear"></pre>
+</section>
+
+<section>
+  <h2>Not covered here</h2>
+  <p>Clients that are not browsers: <code>scripts/dev tool api-client-tester</code>. Counters:
+    <code>XHRChallenges</code>, <code>XHRChallengesBadCookie</code>, <code>LenExpiringRateLimits</code> and
+    <code>LenRateLimitWindows</code> in <code>logs/banjax/metrics.log</code>.</p>
+</section>
+
+<section>
+  <h2>Request log <span class="muted">(newest first)</span></h2>
+  <table>
+    <thead><tr><th>Time</th><th>Request</th><th>Status</th><th>X-Banjax-Decision</th><th>Error field</th></tr></thead>
+    <tbody id="log"></tbody>
+  </table>
+</section>
+
+<script>
+"use strict";
+
+const SITE_HOST = "spa-test.localhost";
+const API_HOST = "api-test.localhost";
+const port = location.port ? ":" + location.port : "";
+const SITE = location.protocol + "//" + SITE_HOST + port;
+const API = location.protocol + "//" + API_HOST + port;
+const BUDGET = 30; // rate_limit_min_requests_per_minute in banjax-config.yaml
+const CHALLENGE_COOKIES = ["deflect_challenge3", "deflect_altcha"];
+
+const $ = (id) => document.getElementById(id);
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+class Failure extends Error {}
+function check(what, want, got) {
+  if (want !== got) throw new Failure(`${what}: want ${want}, got ${got}`);
+}
+
+// ---- requests ----
+
+function log(name, r) {
+  const row = $("log").insertRow(0);
+  const status = r.networkError ? "network error" : r.status;
+  for (const text of [new Date().toLocaleTimeString(), name, status, r.decision, r.body && r.body.error]) {
+    row.insertCell().textContent = text ?? "-";
+  }
+  while ($("log").rows.length > 200) $("log").deleteRow(-1);
+  return r;
+}
+
+async function get(url, headers) {
+  try {
+    const response = await fetch(url, { headers, cache: "no-store" });
+    return log(url, {
+      status: response.status,
+      decision: response.headers.get("X-Banjax-Decision"),
+      retryAfter: response.headers.get("Retry-After"),
+      body: await response.json().catch(() => null),
+    });
+  } catch (error) {
+    return log(url, { status: 0, networkError: true });
+  }
+}
+
+function setCookie(name, value) {
+  document.cookie = name + "=" + value + "; path=/; SameSite=Lax" + (value ? "" : "; max-age=0");
+}
+
+async function withCookies(replacement, fn) {
+  const saved = document.cookie.split("; ")
+    .map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)])
+    .filter(([name]) => CHALLENGE_COOKIES.includes(name));
+  CHALLENGE_COOKIES.forEach((name) => setCookie(name, replacement));
+  try {
+    return await fn();
+  } finally {
+    CHALLENGE_COOKIES.forEach((name) => setCookie(name, ""));
+    saved.forEach(([name, value]) => setCookie(name, value));
+  }
+}
+const noCookie = (fn) => withCookies("", fn);
+
+let relay = null;
+const relayWaiting = new Map();
+addEventListener("message", (event) => {
+  if (event.origin !== API) return;
+  const key = event.data.ready ? "ready" : event.data.id;
+  const resolve = relayWaiting.get(key);
+  relayWaiting.delete(key);
+  if (resolve) resolve(event.data.result);
+});
+
+function relayAnswer(key, ms) {
+  return new Promise((resolve, reject) => {
+    relayWaiting.set(key, resolve);
+    setTimeout(() => {
+      if (relayWaiting.delete(key)) reject(new Failure(`no answer from the page on ${API_HOST}`));
+    }, ms);
+  });
+}
+
+async function loadRelay() {
+  if (relay) return;
+  const frame = document.createElement("iframe");
+  const ready = relayAnswer("ready", 5000);
+  frame.src = API + "/spa/relay";
+  document.body.append(frame);
+  try {
+    await ready;
+    relay = frame;
+  } catch (error) {
+    frame.remove();
+    throw new Failure(`${API_HOST} did not load: blocked by an earlier run (wait 30s), or not in api_domains`);
+  }
+}
+
+let relayId = 0;
+async function getFromApiHost(url, headers) {
+  await loadRelay();
+  const id = ++relayId;
+  const answer = relayAnswer(id, 10000);
+  relay.contentWindow.postMessage({ id, url, headers }, API);
+  return log(`${url} (from ${API_HOST})`, await answer);
+}
+
+// ---- expectations ----
+
+const show = (r) => `${r.status} ${r.decision || ""}`.trim();
+
+function expectChallengeJSON(r) {
+  check("status", 429, r.status);
+  check("decision", "APIChallengeTooManyRequests", r.decision);
+  check("error", "challenge_required", r.body && r.body.error);
+}
+
+function expectRateLimitJSON(r, decision) {
+  check("status", 429, r.status);
+  check("decision", decision, r.decision);
+  check("error", "too_many_requests", r.body && r.body.error);
+  check("Retry-After equals retry_after", String(r.body.retry_after), r.retryAfter);
+}
+
+async function waitFor(request, done, seconds, what) {
+  for (let i = 0; i < seconds; i++) {
+    const r = await request();
+    if (done(r)) return r;
+    await sleep(1000);
+  }
+  throw new Failure(`${what} within ${seconds}s`);
+}
+
+// a 403 is an nginx block; an iptables ban would be a network error
+async function expectBlockedNotBanned(request) {
+  await waitFor(request, (r) => r.status === 403 || r.networkError, 8, "no block");
+  for (let i = 0; i < 6; i++) {
+    check("status", 403, (await request()).status);
+    await sleep(300);
+  }
+}
+
+const isOpen = (r) => r.status === 200;
+const siteData = () => get(SITE + "/spa/bg/data");
+const sitePathData = () => get(SITE + "/spa/api/data");
+const apiData = () => getFromApiHost(API + "/spa/api/data");
+
+// The sitewide challenge does not apply on an API path: only a challenge of the client's own puts
+// it on the budget. The "instant challenge" regex rule gives it one, for 30 seconds.
+async function ownChallenge() {
+  await get(SITE + "/spa/api/challengeme");
+  return waitFor(() => noCookie(sitePathData), (r) => r.decision !== "APIPathChallengeSkipped", 8, "no challenge of its own");
+}
+
+async function freshBudget(note) {
+  const r = await ownChallenge();
+  if (r.decision !== "APIPathChallengeRateLimited") return r;
+  note(`budget already spent, waiting ${r.body.retry_after}s`);
+  await sleep(r.body.retry_after * 1000 + 500);
+  return ownChallenge();
+}
+
+function loadElement(tag, attribute, path) {
+  return new Promise((resolve) => {
+    const url = `${SITE}${path}?t=${performance.now()}`;
+    const element = document.createElement(tag);
+    if (tag === "link") element.rel = "stylesheet";
+    const finish = (loaded) => async () => {
+      await sleep(50); // the Resource Timing entry can arrive after the event
+      const entry = performance.getEntriesByName(url).pop();
+      element.remove();
+      resolve(log(`${path} (<${tag}>)`, { status: (entry && entry.responseStatus) || 0, loaded }));
+    };
+    element.onload = finish(true);
+    element.onerror = finish(false);
+    element[attribute] = url;
+    document.head.append(element);
+  });
+}
+
+function framePageKind() {
+  return new Promise((resolve) => {
+    const frame = document.createElement("iframe");
+    // without scripts the challenge page can't solve itself and reload before it is inspected
+    frame.sandbox = "allow-same-origin";
+    frame.onload = () => {
+      const page = frame.contentDocument;
+      const kind = page.getElementById("spa-frame-ok") ? "origin page"
+        : page.querySelector(".website-title") ? "challenge page" : "other page";
+      frame.remove();
+      log("/spa/frame (iframe)", { status: kind });
+      resolve(kind);
+    };
+    frame.src = SITE + "/spa/frame";
+    document.body.append(frame);
+  });
+}
+
+// ---- tests ----
+
+const groups = [
+  { title: "Background calls on a challenged site", tests: [
+    { name: "fetch(), no cookie", expect: "429 JSON challenge_required, not a page", run: async () => {
+      const r = await noCookie(siteData);
+      expectChallengeJSON(r);
+      return `${show(r)}, challenge: ${r.body.challenge}`;
+    } },
+    { name: "Image, script and stylesheet, no cookie", expect: "429 and a load error", run: () => noCookie(async () => {
+      for (const [tag, attribute, path] of [["img", "src", "/spa/bg/image"], ["script", "src", "/spa/bg/script"], ["link", "href", "/spa/bg/style"]]) {
+        const r = await loadElement(tag, attribute, path);
+        check(`<${tag}> loaded`, false, r.loaded);
+        if (r.status) check(`<${tag}> status`, 429, r.status);
+      }
+      return "all three refused";
+    }) },
+    { name: "Six challenged calls in a row", expect: "429 JSON each time, never a block or ban", run: () => noCookie(async () => {
+      for (let i = 0; i < 6; i++) expectChallengeJSON(await siteData());
+      return "still 429 after six";
+    }) },
+    { name: "Invalid challenge cookie", expect: "429 JSON (counted as XHRChallengesBadCookie)", run: async () => {
+      const r = await withCookies("tampered", siteData);
+      expectChallengeJSON(r);
+      return show(r);
+    } },
+    { name: "Solved challenge cookie", expect: "200", run: async () => {
+      const r = await siteData();
+      check("status", 200, r.status);
+      return show(r);
+    } },
+    { name: "Page load (iframe), no cookie", expect: "still the HTML challenge page", run: async () => {
+      const kind = await noCookie(framePageKind);
+      check("frame shows", "challenge page", kind);
+      return kind;
+    } },
+  ] },
+  { title: "CORS preflight", tests: [
+    { name: "Preflight to a challenged path, no cookie", expect: "the preflight reaches the origin; the call after it is challenged, which a page on another host sees as a network error", run: async () => {
+      const before = await siteData();
+      check("status with cookie", 200, before.status);
+      const r = await getFromApiHost(SITE + "/spa/bg/data", { "X-SPA-Test": "1" });
+      const after = await siteData();
+      check("preflights at the origin", before.body.preflights + 1, after.body.preflights);
+      check("call after the preflight is a network error", true, !!r.networkError);
+      return "preflight passed, call challenged";
+    } },
+  ] },
+  { title: "API domain (api_domains)", tests: [
+    { name: "Never challenged", expect: "200 APIDomainChallengeSkipped, despite the sitewide challenge", run: async () => {
+      const r = await apiData();
+      check("status", 200, r.status);
+      check("decision", "APIDomainChallengeSkipped", r.decision);
+      return show(r);
+    } },
+    { name: "Called from the site, with a preflight", expect: "200, readable by the page", run: async () => {
+      const r = await get(API + "/spa/api/data", { "X-SPA-Test": "1" });
+      check("status", 200, r.status);
+      return show(r);
+    } },
+    { name: "Trips a challenge regex rule", expect: "429 JSON too_many_requests, on the API domain only", run: async (note) => {
+      await getFromApiHost(API + "/challengeme");
+      const r = await waitFor(apiData, (r) => r.status !== 200, 8, "no rate limit");
+      expectRateLimitJSON(r, "ExpiringTooManyRequests");
+      check("the site", 200, (await siteData()).status);
+      note("passed, waiting for the rate limit to expire");
+      await waitFor(apiData, isOpen, 45, "rate limit did not expire");
+      return `${show(r)}, retry_after ${r.body.retry_after}`;
+    } },
+    { name: "Trips an iptables_block regex rule", expect: "403 on the API domain only, no iptables ban", run: async (note) => {
+      await getFromApiHost(API + "/banme");
+      await expectBlockedNotBanned(apiData);
+      check("the site", 200, (await siteData()).status);
+      note("passed, waiting for the block to expire");
+      await waitFor(apiData, isOpen, 45, "block did not expire");
+      return "403, not banned";
+    } },
+  ] },
+  { title: "API path (api_paths)", tests: [
+    { name: "No cookie", expect: "200 APIPathChallengeSkipped: the sitewide challenge does not apply here", run: async (note) => {
+      note("waiting for any challenge of your own to expire");
+      const r = await waitFor(() => noCookie(sitePathData), (r) => r.decision === "APIPathChallengeSkipped", 35, "still challenged by name");
+      check("status", 200, r.status);
+      return show(r);
+    } },
+    { name: `No cookie, challenged by name, over ${BUDGET} requests a minute`, expect: "429 JSON too_many_requests; with a cookie still 200", run: async (note) => {
+      await freshBudget(note);
+      const r = await noCookie(async () => {
+        for (let i = 0; i <= BUDGET; i++) {
+          const r = await sitePathData();
+          if (r.status !== 200) return r;
+          check("decision", "APIPathChallengeRateLimitPassed", r.decision);
+        }
+        throw new Failure(`more than ${BUDGET} requests passed`);
+      });
+      expectRateLimitJSON(r, "APIPathChallengeRateLimited");
+      check("status with cookie", 200, (await sitePathData()).status);
+      return `${show(r)}, retry_after ${r.body.retry_after}`;
+    } },
+    { name: "Trips an iptables_block regex rule", expect: "403, no iptables ban", run: async (note) => {
+      await get(SITE + "/spa/api/banme");
+      await expectBlockedNotBanned(sitePathData);
+      note("passed, waiting for the block to expire");
+      await waitFor(sitePathData, isOpen, 45, "block did not expire");
+      return "403, not banned";
+    } },
+  ] },
+];
+
+const kafkaTests = [
+  { name: "rate_limit_ip check", expect: "429 JSON, ExpiringRateLimited, even with a cookie", run: async () => {
+    for (let i = 0; i <= BUDGET; i++) {
+      const r = await sitePathData();
+      if (r.status === 200) continue;
+      expectRateLimitJSON(r, "ExpiringRateLimited");
+      return `${show(r)} after ${i} requests`;
+    }
+    throw new Failure("no limit in force: send the command first");
+  } },
+];
+
+// ---- page ----
+
+function setResult(test, cls, text) {
+  test.cell.className = cls;
+  test.cell.textContent = text;
+}
+
+async function runTest(test) {
+  setResult(test, "muted", "running...");
+  try {
+    setResult(test, "pass", "PASS: " + await test.run((text) => setResult(test, "muted", text)));
+    return true;
+  } catch (error) {
+    if (!(error instanceof Failure)) console.error(error);
+    setResult(test, "fail", "FAIL: " + error.message);
+    return false;
+  }
+}
+
+// one at a time: the tests swap the same cookies and share one client ip
+async function run(tests) {
+  const buttons = document.querySelectorAll("button");
+  buttons.forEach((button) => { button.disabled = true; });
+  let passed = 0;
+  for (const test of tests) if (await runTest(test)) passed++;
+  buttons.forEach((button) => { button.disabled = false; });
+  return passed;
+}
+
+function addTest(tbody, test) {
+  const row = tbody.insertRow();
+  const name = document.createElement("b");
+  name.textContent = test.name;
+  const expect = document.createElement("div");
+  expect.className = "muted";
+  expect.textContent = test.expect;
+  row.insertCell().append(name, expect);
+  test.cell = row.insertCell();
+  setResult(test, "muted", "not run");
+  const button = document.createElement("button");
+  button.textContent = "Run";
+  button.onclick = () => run([test]);
+  row.insertCell().append(button);
+}
+
+for (const group of groups) {
+  const section = document.createElement("section");
+  const title = document.createElement("h2");
+  title.textContent = group.title;
+  const table = document.createElement("table");
+  table.className = "tests";
+  section.append(title, table);
+  $("groups").append(section);
+  group.tests.forEach((test) => addTest(table.createTBody(), test));
+}
+kafkaTests.forEach((test) => addTest($("kafka-tests"), test));
+
+$("run-all").onclick = async () => {
+  const tests = groups.flatMap((group) => group.tests);
+  $("summary").className = "muted";
+  $("summary").textContent = "running...";
+  const passed = await run(tests);
+  $("summary").className = passed === tests.length ? "pass" : "fail";
+  $("summary").textContent = `${passed} of ${tests.length} passed`;
+};
+
+const kafka = "scripts/dev tool kafka-cmd-tester ";
+$("site-host").textContent = SITE_HOST;
+$("api-host").textContent = API_HOST;
+$("cmd-rate-limit").textContent = `${kafka}-cmd rate_limit_ip -value <client-ip> -host ${SITE_HOST} -requests-per-minute ${BUDGET} -ttl 300`;
+$("cmd-api-challenge").textContent = `${kafka}-cmd challenge_all -host ${API_HOST}`;
+$("cmd-altcha").textContent = `${kafka}-cmd altcha_challenge_all -host ${SITE_HOST}`;
+$("cmd-clear").textContent = `${kafka}-cmd clear_rules -host ${SITE_HOST}\n${kafka}-cmd clear_rules -value <client-ip>`;
+
+if (location.hostname !== SITE_HOST || location.port === "8080") {
+  const link = document.createElement("a");
+  link.href = `http://${SITE_HOST}/spa`;
+  link.textContent = link.href;
+  $("wrong-host").append("These tests only work at ", link);
+  $("wrong-host").hidden = false;
+  document.querySelectorAll("button").forEach((button) => { button.disabled = true; });
+}
+</script>
+</body>
+</html>
